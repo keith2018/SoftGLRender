@@ -48,6 +48,23 @@ struct PrimitiveHolder {
   size_t indices[3] = {0, 0, 0};
 };
 
+struct TriangleBinData {
+  const VertexHolder *vert[3] = {nullptr, nullptr, nullptr};
+  bool frontFacing = true;
+  int minX = 0;
+  int minY = 0;
+  int maxX = 0;
+  int maxY = 0;
+  float x0 = 0.f;
+  float y0 = 0.f;
+  float db1dx = 0.f;
+  float db1dy = 0.f;
+  float db2dx = 0.f;
+  float db2dy = 0.f;
+  glm::aligned_vec4 vertZ = glm::aligned_vec4(0.f);
+  glm::aligned_vec4 vertW = glm::aligned_vec4(0.f);
+};
+
 class SampleContext {
  public:
   bool inside = false;
@@ -166,11 +183,9 @@ class PixelQuadContext {
   PixelContext pixels[4];
 
   // triangle vertex screen space position
-  glm::aligned_vec4 vertPos[3];
   glm::aligned_vec4 vertPosFlat[4];
 
   // triangle barycentric correct
-  const float *vertZ[3] = {nullptr, nullptr, nullptr};
   glm::aligned_vec4 vertW = glm::aligned_vec4(0.f, 0.f, 0.f, 1.f);
 
   // triangle vertex shader varyings

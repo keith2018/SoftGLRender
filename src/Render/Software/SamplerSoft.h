@@ -276,6 +276,20 @@ T BaseSampler<T>::samplePixelBilinear(Buffer<T> *buffer, glm::vec2 uv, WrapMode 
     s2 = row0[1];
     s3 = row1[0];
     s4 = row1[1];
+  } else if (buffer->isLinear() && wrap == Wrap_REPEAT && w > 0 && h > 0 &&
+             (w & (w - 1)) == 0 && (h & (h - 1)) == 0) {
+    const T *data = buffer->getRawDataPtr();
+    size_t stride = buffer->getInnerWidth();
+    int x0 = x & (w - 1);
+    int x1 = (x + 1) & (w - 1);
+    int y0 = y & (h - 1);
+    int y1 = (y + 1) & (h - 1);
+    const T *row0 = data + (size_t) y0 * stride;
+    const T *row1 = data + (size_t) y1 * stride;
+    s1 = row0[x0];
+    s2 = row0[x1];
+    s3 = row1[x0];
+    s4 = row1[x1];
   } else {
     s1 = pixelWithWrapMode(buffer, x, y, wrap, border);
     s2 = pixelWithWrapMode(buffer, x + 1, y, wrap, border);

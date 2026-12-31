@@ -173,7 +173,11 @@ void RendererSoft::processVertexShader() {
   varyingsAlignedSize_ = MemoryUtils::alignedSize(varyingsCnt_ * sizeof(float));
   varyingsAlignedCnt_ = varyingsAlignedSize_ / sizeof(float);
 
-  varyings_ = MemoryUtils::makeAlignedBuffer<float>(vao_->vertexCnt * varyingsAlignedCnt_);
+  size_t neededVaryings = vao_->vertexCnt * varyingsAlignedCnt_;
+  if (neededVaryings > varyingsCap_) {
+    varyings_ = MemoryUtils::makeAlignedBuffer<float>(neededVaryings);
+    varyingsCap_ = neededVaryings;
+  }
   float *varyingBuffer = varyings_.get();
 
   uint8_t *vertexPtr = vao_->vertexes.data();
@@ -320,21 +324,25 @@ void RendererSoft::processRasterization() {
       }
       break;
     case Primitive_TRIANGLE:
-      threadQuadCtx_.resize(threadPool_.getThreadCnt());
-      for (auto &ctx : threadQuadCtx_) {
-        ctx.SetVaryingsSize(varyingsAlignedCnt_);
-        ctx.shaderProgram = shaderProgram_->clone();
-        ctx.shaderProgram->prepareFragmentShader();
+      if (renderState_->polygonMode == PolygonMode_FILL) {
+        size_t ctxCnt = threadPool_.getThreadCnt() + 1;
+        threadQuadCtx_.resize(ctxCnt);
+        for (auto &ctx : threadQuadCtx_) {
+          ctx.SetVaryingsSize(varyingsAlignedCnt_);
+          if (fboColor_) {
+            ctx.shaderProgram = shaderProgram_->clone();
+            ctx.shaderProgram->prepareFragmentShader();
 
-        // setup derivative
-        DerivativeContext &df_ctx = ctx.shaderProgram->getShaderBuiltin().dfCtx;
-        df_ctx.p0 = ctx.pixels[0].varyingsFrag;
-        df_ctx.p1 = ctx.pixels[1].varyingsFrag;
-        df_ctx.p2 = ctx.pixels[2].varyingsFrag;
-        df_ctx.p3 = ctx.pixels[3].varyingsFrag;
+            // setup derivative
+            DerivativeContext &df_ctx = ctx.shaderProgram->getShaderBuiltin().dfCtx;
+            df_ctx.p0 = ctx.pixels[0].varyingsFrag;
+            df_ctx.p1 = ctx.pixels[1].varyingsFrag;
+            df_ctx.p2 = ctx.pixels[2].varyingsFrag;
+            df_ctx.p3 = ctx.pixels[3].varyingsFrag;
+          }
+        }
       }
       rasterizationPolygons(primitives_);
-      threadPool_.waitTasksFinish();
       break;
   }
 }
@@ -622,15 +630,130 @@ void RendererSoft::rasterizationPolygonsLine(std::vector<PrimitiveHolder> &primi
 }
 
 void RendererSoft::rasterizationPolygonsTriangle(std::vector<PrimitiveHolder> &primitives) {
+  int vpW = (int) viewport_.width;
+  int vpH = (int) viewport_.height;
+  if (vpW <= 0 || vpH <= 0) {
+    return;
+  }
+
+  int tileSize = rasterBlockSize_;
+  int tileCols = (vpW + tileSize - 1) / tileSize;
+  int tileRows = (vpH + tileSize - 1) / tileSize;
+  int tileCnt = tileCols * tileRows;
+
+  if ((int) tileBins_.size() < tileCnt) {
+    tileBins_.resize(tileCnt);
+  }
+  for (int t = 0; t < tileCnt; t++) {
+    tileBins_[t].clear();
+  }
+  binTriangles_.clear();
+  activeTiles_.clear();
+
   for (auto &triangle : primitives) {
     if (triangle.discard) {
       continue;
     }
-    rasterizationTriangle(&vertexes_[triangle.indices[0]],
-                          &vertexes_[triangle.indices[1]],
-                          &vertexes_[triangle.indices[2]],
-                          triangle.frontFacing);
+
+    const VertexHolder *v0 = &vertexes_[triangle.indices[0]];
+    const VertexHolder *v1 = &vertexes_[triangle.indices[1]];
+    const VertexHolder *v2 = &vertexes_[triangle.indices[2]];
+
+    const glm::aligned_vec4 &p0 = v0->fragPos;
+    const glm::aligned_vec4 &p1 = v1->fragPos;
+    const glm::aligned_vec4 &p2 = v2->fragPos;
+
+    float area = (p2.x - p0.x) * (p1.y - p0.y) - (p1.x - p0.x) * (p2.y - p0.y);
+    if (std::abs(area) < FLT_EPSILON) {
+      continue;
+    }
+
+    float fMinX = std::max(std::min(std::min(p0.x, p1.x), p2.x) - 0.5f, 0.f);
+    float fMinY = std::max(std::min(std::min(p0.y, p1.y), p2.y) - 0.5f, 0.f);
+    float fMaxX = std::min(std::max(std::max(p0.x, p1.x), p2.x) + 0.5f, (float) (vpW - 1));
+    float fMaxY = std::min(std::max(std::max(p0.y, p1.y), p2.y) + 0.5f, (float) (vpH - 1));
+    if (fMinX > fMaxX || fMinY > fMaxY) {
+      continue;
+    }
+
+    int minX = (int) std::floor(fMinX);
+    int minY = (int) std::floor(fMinY);
+    int maxX = std::min((int) std::ceil(fMaxX), vpW - 1);
+    int maxY = std::min((int) std::ceil(fMaxY), vpH - 1);
+
+    float invArea = 1.f / area;
+    TriangleBinData bin;
+    bin.vert[0] = v0;
+    bin.vert[1] = v1;
+    bin.vert[2] = v2;
+    bin.frontFacing = triangle.frontFacing;
+    bin.minX = minX;
+    bin.minY = minY;
+    bin.maxX = maxX;
+    bin.maxY = maxY;
+    bin.x0 = p0.x;
+    bin.y0 = p0.y;
+    bin.db1dx = (p0.y - p2.y) * invArea;
+    bin.db1dy = (p2.x - p0.x) * invArea;
+    bin.db2dx = (p1.y - p0.y) * invArea;
+    bin.db2dy = (p0.x - p1.x) * invArea;
+    bin.vertZ = {p0.z, p1.z, p2.z, 0.f};
+    bin.vertW = {p0.w, p1.w, p2.w, 0.f};
+
+    uint32_t triIdx = (uint32_t) binTriangles_.size();
+    binTriangles_.push_back(bin);
+
+    int tx0 = minX / tileSize;
+    int tx1 = maxX / tileSize;
+    int ty0 = minY / tileSize;
+    int ty1 = maxY / tileSize;
+
+    if (tx0 == tx1 && ty0 == ty1) {
+      tileBins_[ty0 * tileCols + tx0].push_back(triIdx);
+    } else {
+      float db0dx = -(bin.db1dx + bin.db2dx);
+      float db0dy = -(bin.db1dy + bin.db2dy);
+      for (int ty = ty0; ty <= ty1; ty++) {
+        float ry0 = (float) (ty * tileSize) - bin.y0;
+        float ry1 = (float) ((ty + 1) * tileSize) - bin.y0;
+        float maxB0y = (db0dy > 0.f ? ry1 : ry0) * db0dy;
+        float maxB1y = (bin.db1dy > 0.f ? ry1 : ry0) * bin.db1dy;
+        float maxB2y = (bin.db2dy > 0.f ? ry1 : ry0) * bin.db2dy;
+        int rowBase = ty * tileCols;
+        for (int tx = tx0; tx <= tx1; tx++) {
+          float rx0 = (float) (tx * tileSize) - bin.x0;
+          float rx1 = (float) ((tx + 1) * tileSize) - bin.x0;
+          float maxB0 = 1.f + (db0dx > 0.f ? rx1 : rx0) * db0dx + maxB0y;
+          float maxB1 = (bin.db1dx > 0.f ? rx1 : rx0) * bin.db1dx + maxB1y;
+          float maxB2 = (bin.db2dx > 0.f ? rx1 : rx0) * bin.db2dx + maxB2y;
+          if (maxB0 < -1e-5f || maxB1 < -1e-5f || maxB2 < -1e-5f) {
+            continue;
+          }
+          tileBins_[rowBase + tx].push_back(triIdx);
+        }
+      }
+    }
   }
+
+  for (int t = 0; t < tileCnt; t++) {
+    if (!tileBins_[t].empty()) {
+      activeTiles_.push_back(t);
+    }
+  }
+
+  if (activeTiles_.empty()) {
+    return;
+  }
+
+#ifdef RASTER_MULTI_THREAD
+  threadPool_.parallelFor(activeTiles_.size(), [this, tileCols](size_t taskIdx, size_t threadId) {
+    rasterizationTile(activeTiles_[taskIdx], tileCols, threadQuadCtx_[threadId]);
+  });
+#else
+  for (int tileIdx : activeTiles_) {
+    rasterizationTile(tileIdx, tileCols, threadQuadCtx_[0]);
+  }
+#endif
 }
 
 void RendererSoft::rasterizationPoint(VertexHolder *v, float pointSize) {
@@ -717,75 +840,221 @@ void RendererSoft::rasterizationLine(VertexHolder *v0, VertexHolder *v1, float l
   }
 }
 
-void RendererSoft::rasterizationTriangle(VertexHolder *v0, VertexHolder *v1, VertexHolder *v2, bool frontFacing) {
+void RendererSoft::rasterizationTile(int tileIdx, int tileCols, PixelQuadContext &pixelQuad) {
   // TODO top-left rule
-  VertexHolder *vert[3] = {v0, v1, v2};
-  glm::aligned_vec4 screenPos[3] = {vert[0]->fragPos, vert[1]->fragPos, vert[2]->fragPos};
-  BoundingBox bounds = triangleBoundingBox(screenPos, viewport_.width, viewport_.height);
-  bounds.min -= 1.f;
+  int tileSize = rasterBlockSize_;
+  int tx = tileIdx % tileCols;
+  int ty = tileIdx / tileCols;
+  int tileMinX = tx * tileSize;
+  int tileMinY = ty * tileSize;
+  int tileMaxX = std::min(tileMinX + tileSize - 1, (int) viewport_.width - 1);
+  int tileMaxY = std::min(tileMinY + tileSize - 1, (int) viewport_.height - 1);
 
-  auto blockSize = rasterBlockSize_;
-  int blockCntX = (bounds.max.x - bounds.min.x + blockSize - 1.f) / blockSize;
-  int blockCntY = (bounds.max.y - bounds.min.y + blockSize - 1.f) / blockSize;
+  const auto &triList = tileBins_[tileIdx];
+  for (uint32_t triIdx : triList) {
+    const TriangleBinData &tri = binTriangles_[triIdx];
+    int startX = std::max(tileMinX, tri.minX) & ~1;
+    int startY = std::max(tileMinY, tri.minY) & ~1;
+    int endX = std::min(tileMaxX, tri.maxX);
+    int endY = std::min(tileMaxY, tri.maxY);
+    if (startX > endX || startY > endY) {
+      continue;
+    }
 
-  for (int blockY = 0; blockY < blockCntY; blockY++) {
-    for (int blockX = 0; blockX < blockCntX; blockX++) {
-#ifdef RASTER_MULTI_THREAD
-      threadPool_.pushTask([&, vert, bounds, blockSize, blockX, blockY](int thread_id) {
-        // init pixel quad
-        auto &pixelQuad = threadQuadCtx_[thread_id];
-#else
-        auto &pixelQuad = threadQuadCtx_[0];
-#endif
-        pixelQuad.frontFacing = frontFacing;
+    const float db1dx = tri.db1dx;
+    const float db1dy = tri.db1dy;
+    const float db2dx = tri.db2dx;
+    const float db2dy = tri.db2dy;
+    const float db1dx2 = db1dx * 2.f;
+    const float db2dx2 = db2dx * 2.f;
+    const float db1dy2 = db1dy * 2.f;
+    const float db2dy2 = db2dy * 2.f;
 
-        for (int i = 0; i < 3; i++) {
-          pixelQuad.vertPos[i] = vert[i]->fragPos;
-          pixelQuad.vertZ[i] = &vert[i]->fragPos.z;
-          pixelQuad.vertW[i] = vert[i]->fragPos.w;
-          pixelQuad.vertVaryings[i] = vert[i]->varyings;
-        }
+    if (rasterSamples_ == 1) {
+      float rowB1 = ((float) startX + 0.5f - tri.x0) * db1dx + ((float) startY + 0.5f - tri.y0) * db1dy;
+      float rowB2 = ((float) startX + 0.5f - tri.x0) * db2dx + ((float) startY + 0.5f - tri.y0) * db2dy;
 
-        glm::aligned_vec4 *vertPos = pixelQuad.vertPos;
-        pixelQuad.vertPosFlat[0] = {vertPos[2].x, vertPos[1].x, vertPos[0].x, 0.f};
-        pixelQuad.vertPosFlat[1] = {vertPos[2].y, vertPos[1].y, vertPos[0].y, 0.f};
-        pixelQuad.vertPosFlat[2] = {vertPos[0].z, vertPos[1].z, vertPos[2].z, 0.f};
-        pixelQuad.vertPosFlat[3] = {vertPos[0].w, vertPos[1].w, vertPos[2].w, 0.f};
+      if (!fboColor_) {
+        const float z0 = tri.vertZ.x;
+        const float z1 = tri.vertZ.y;
+        const float z2 = tri.vertZ.z;
+        const float minZ = viewport_.absMinDepth;
+        const float maxZ = viewport_.absMaxDepth;
 
-        // block rasterization
-        int blockStartX = bounds.min.x + blockX * blockSize;
-        int blockStartY = bounds.min.y + blockY * blockSize;
-        for (int y = blockStartY + 1; y < blockStartY + blockSize && y <= bounds.max.y; y += 2) {
-          for (int x = blockStartX + 1; x < blockStartX + blockSize && x <= bounds.max.x; x += 2) {
-            pixelQuad.Init((float) x, (float) y, rasterSamples_);
-            rasterizationPixelQuad(pixelQuad);
+        for (int y = startY; y <= endY; y += 2) {
+          float b1 = rowB1;
+          float b2 = rowB2;
+          for (int x = startX; x <= endX; x += 2) {
+            float p0_b1 = b1, p0_b2 = b2, p0_b0 = 1.f - p0_b1 - p0_b2;
+            float p1_b1 = b1 + db1dx, p1_b2 = b2 + db2dx, p1_b0 = 1.f - p1_b1 - p1_b2;
+            float p2_b1 = b1 + db1dy, p2_b2 = b2 + db2dy, p2_b0 = 1.f - p2_b1 - p2_b2;
+            float p3_b1 = p1_b1 + db1dy, p3_b2 = p1_b2 + db2dy, p3_b0 = 1.f - p3_b1 - p3_b2;
+
+            if (p0_b0 >= 0.f && p0_b1 >= 0.f && p0_b2 >= 0.f) {
+              float z = p0_b0 * z0 + p0_b1 * z1 + p0_b2 * z2;
+              if (z >= minZ && z <= maxZ) {
+                processDepthTest(x, y, z, 0, false);
+              }
+            }
+            if (p1_b0 >= 0.f && p1_b1 >= 0.f && p1_b2 >= 0.f) {
+              float z = p1_b0 * z0 + p1_b1 * z1 + p1_b2 * z2;
+              if (z >= minZ && z <= maxZ) {
+                processDepthTest(x + 1, y, z, 0, false);
+              }
+            }
+            if (p2_b0 >= 0.f && p2_b1 >= 0.f && p2_b2 >= 0.f) {
+              float z = p2_b0 * z0 + p2_b1 * z1 + p2_b2 * z2;
+              if (z >= minZ && z <= maxZ) {
+                processDepthTest(x, y + 1, z, 0, false);
+              }
+            }
+            if (p3_b0 >= 0.f && p3_b1 >= 0.f && p3_b2 >= 0.f) {
+              float z = p3_b0 * z0 + p3_b1 * z1 + p3_b2 * z2;
+              if (z >= minZ && z <= maxZ) {
+                processDepthTest(x + 1, y + 1, z, 0, false);
+              }
+            }
+            b1 += db1dx2;
+            b2 += db2dx2;
           }
+          rowB1 += db1dy2;
+          rowB2 += db2dy2;
         }
-#ifdef RASTER_MULTI_THREAD
-      });
-#endif
+        continue;
+      }
+
+      pixelQuad.frontFacing = tri.frontFacing;
+      pixelQuad.vertPosFlat[2] = tri.vertZ;
+      pixelQuad.vertPosFlat[3] = tri.vertW;
+      pixelQuad.vertW = tri.vertW;
+      pixelQuad.vertVaryings[0] = tri.vert[0]->varyings;
+      pixelQuad.vertVaryings[1] = tri.vert[1]->varyings;
+      pixelQuad.vertVaryings[2] = tri.vert[2]->varyings;
+
+      for (int i = 0; i < 4; i++) {
+        auto &px = pixelQuad.pixels[i];
+        px.sampleCount = 1;
+        px.sampleSize = 1;
+        px.coverage = 1;
+        px.sampleShading = &px.samples[0];
+      }
+
+      for (int y = startY; y <= endY; y += 2) {
+        float b1 = rowB1;
+        float b2 = rowB2;
+        for (int x = startX; x <= endX; x += 2) {
+          float p0_b1 = b1, p0_b2 = b2, p0_b0 = 1.f - p0_b1 - p0_b2;
+          float p1_b1 = b1 + db1dx, p1_b2 = b2 + db2dx, p1_b0 = 1.f - p1_b1 - p1_b2;
+          float p2_b1 = b1 + db1dy, p2_b2 = b2 + db2dy, p2_b0 = 1.f - p2_b1 - p2_b2;
+          float p3_b1 = p1_b1 + db1dy, p3_b2 = p1_b2 + db2dy, p3_b0 = 1.f - p3_b1 - p3_b2;
+
+          bool in0 = (p0_b0 >= 0.f && p0_b1 >= 0.f && p0_b2 >= 0.f);
+          bool in1 = (p1_b0 >= 0.f && p1_b1 >= 0.f && p1_b2 >= 0.f);
+          bool in2 = (p2_b0 >= 0.f && p2_b1 >= 0.f && p2_b2 >= 0.f);
+          bool in3 = (p3_b0 >= 0.f && p3_b1 >= 0.f && p3_b2 >= 0.f);
+
+          if (in0 || in1 || in2 || in3) {
+            auto setPixel = [&](int idx, int px, int py, bool inside, float bc0, float bc1, float bc2) {
+              auto &p = pixelQuad.pixels[idx];
+              p.inside = inside;
+              auto &s = p.samples[0];
+              s.inside = inside;
+              s.fboCoord = glm::ivec2(px, py);
+              s.position = glm::aligned_vec4((float) px + 0.5f, (float) py + 0.5f, 0.f, 0.f);
+              s.barycentric = glm::aligned_vec4(bc0, bc1, bc2, 0.f);
+            };
+            setPixel(0, x, y, in0, p0_b0, p0_b1, p0_b2);
+            setPixel(1, x + 1, y, in1, p1_b0, p1_b1, p1_b2);
+            setPixel(2, x, y + 1, in2, p2_b0, p2_b1, p2_b2);
+            setPixel(3, x + 1, y + 1, in3, p3_b0, p3_b1, p3_b2);
+            shadePixelQuad(pixelQuad);
+          }
+
+          b1 += db1dx2;
+          b2 += db2dx2;
+        }
+        rowB1 += db1dy2;
+        rowB2 += db2dy2;
+      }
+    } else {
+      pixelQuad.frontFacing = tri.frontFacing;
+      pixelQuad.vertPosFlat[2] = tri.vertZ;
+      pixelQuad.vertPosFlat[3] = tri.vertW;
+      pixelQuad.vertW = tri.vertW;
+      pixelQuad.vertVaryings[0] = tri.vert[0]->varyings;
+      pixelQuad.vertVaryings[1] = tri.vert[1]->varyings;
+      pixelQuad.vertVaryings[2] = tri.vert[2]->varyings;
+
+      const glm::vec2 *loc4x = PixelContext::GetSampleLocation4X();
+      float offB1[5], offB2[5];
+      for (int s = 0; s < 4; s++) {
+        offB1[s] = loc4x[s].x * db1dx + loc4x[s].y * db1dy;
+        offB2[s] = loc4x[s].x * db2dx + loc4x[s].y * db2dy;
+      }
+      offB1[4] = 0.5f * db1dx + 0.5f * db1dy;
+      offB2[4] = 0.5f * db2dx + 0.5f * db2dy;
+
+      float rowB1 = ((float) startX - tri.x0) * db1dx + ((float) startY - tri.y0) * db1dy;
+      float rowB2 = ((float) startX - tri.x0) * db2dx + ((float) startY - tri.y0) * db2dy;
+
+      for (int y = startY; y <= endY; y += 2) {
+        float b1 = rowB1;
+        float b2 = rowB2;
+        for (int x = startX; x <= endX; x += 2) {
+          float quadB1[4] = {b1, b1 + db1dx, b1 + db1dy, b1 + db1dx + db1dy};
+          float quadB2[4] = {b2, b2 + db2dx, b2 + db2dy, b2 + db2dx + db2dy};
+          int quadX[4] = {x, x + 1, x, x + 1};
+          int quadY[4] = {y, y, y + 1, y + 1};
+
+          bool anyInside = false;
+          for (int pIdx = 0; pIdx < 4; pIdx++) {
+            auto &pixel = pixelQuad.pixels[pIdx];
+            pixel.sampleCount = rasterSamples_;
+            pixel.sampleSize = 5;
+            pixel.coverage = 0;
+            int px = quadX[pIdx];
+            int py = quadY[pIdx];
+            for (int s = 0; s < 5; s++) {
+              float sb1 = quadB1[pIdx] + offB1[s];
+              float sb2 = quadB2[pIdx] + offB2[s];
+              float sb0 = 1.f - sb1 - sb2;
+              bool sIn = (sb0 >= 0.f && sb1 >= 0.f && sb2 >= 0.f);
+              auto &sample = pixel.samples[s];
+              sample.inside = sIn;
+              sample.fboCoord = glm::ivec2(px, py);
+              sample.position = glm::aligned_vec4(
+                  (float) px + (s < 4 ? loc4x[s].x : 0.5f),
+                  (float) py + (s < 4 ? loc4x[s].y : 0.5f),
+                  0.f, 0.f);
+              sample.barycentric = glm::aligned_vec4(sb0, sb1, sb2, 0.f);
+              if (s < 4 && sIn) {
+                pixel.coverage++;
+              }
+            }
+            pixel.inside = pixel.coverage > 0;
+            pixel.sampleShading = &pixel.samples[4];
+            pixel.InitShadingSample();
+            if (pixel.inside) {
+              anyInside = true;
+            }
+          }
+
+          if (anyInside) {
+            shadePixelQuad(pixelQuad);
+          }
+
+          b1 += db1dx2;
+          b2 += db2dx2;
+        }
+        rowB1 += db1dy2;
+        rowB2 += db2dy2;
+      }
     }
   }
 }
 
-void RendererSoft::rasterizationPixelQuad(PixelQuadContext &quad) {
-  glm::aligned_vec4 *vert = quad.vertPosFlat;
-  glm::aligned_vec4 &v0 = quad.vertPos[0];
-
-  // barycentric
-  for (auto &pixel : quad.pixels) {
-    for (int i = 0; i < pixel.sampleSize; i++) {
-      auto &sample = pixel.samples[i];
-      sample.inside = barycentric(vert, v0, sample.position, sample.barycentric);
-    }
-    pixel.InitCoverage();
-    pixel.InitShadingSample();
-  }
-  if (!quad.CheckInside()) {
-    return;
-  }
-
-  // depth-only fast path (e.g. shadow map pass)
+void RendererSoft::shadePixelQuad(PixelQuadContext &quad) {
+  // depth-only fast path (e.g. shadow map pass with MSAA)
   if (!fboColor_) {
     for (auto &pixel : quad.pixels) {
       if (!pixel.inside) {
@@ -910,31 +1179,32 @@ void RendererSoft::multiSampleResolve() {
 
   auto *srcPtr = fboColor_->bufferMs4x->getRawDataPtr();
   auto *dstPtr = fboColor_->buffer->getRawDataPtr();
+  size_t width = fboColor_->width;
+  size_t height = fboColor_->height;
+  int sampleCnt = fboColor_->sampleCnt;
+  float invSampleCnt = 1.f / (float) sampleCnt;
 
-  for (size_t row = 0; row < fboColor_->height; row++) {
-    auto *rowSrc = srcPtr + row * fboColor_->width;
-    auto *rowDst = dstPtr + row * fboColor_->width;
-#ifdef RASTER_MULTI_THREAD
-    threadPool_.pushTask([&, rowSrc, rowDst](int thread_id) {
-#endif
-      auto *src = rowSrc;
-      auto *dst = rowDst;
-      for (size_t idx = 0; idx < fboColor_->width; idx++) {
-        glm::vec4 color(0.f);
-        for (int i = 0; i < fboColor_->sampleCnt; i++) {
-          color += (glm::vec4) (*src)[i];
-        }
-        color /= fboColor_->sampleCnt;
-        *dst = color;
-        src++;
-        dst++;
+  auto resolveRow = [srcPtr, dstPtr, width, sampleCnt, invSampleCnt](size_t row, size_t /*threadId*/) {
+    auto *src = srcPtr + row * width;
+    auto *dst = dstPtr + row * width;
+    for (size_t idx = 0; idx < width; idx++) {
+      glm::vec4 color(0.f);
+      for (int i = 0; i < sampleCnt; i++) {
+        color += (glm::vec4) (*src)[i];
       }
-#ifdef RASTER_MULTI_THREAD
-    });
-#endif
-  }
+      *dst = color * invSampleCnt;
+      src++;
+      dst++;
+    }
+  };
 
-  threadPool_.waitTasksFinish();
+#ifdef RASTER_MULTI_THREAD
+  threadPool_.parallelFor(height, resolveRow);
+#else
+  for (size_t row = 0; row < height; row++) {
+    resolveRow(row, 0);
+  }
+#endif
 }
 
 RGBA *RendererSoft::getFrameColor(int x, int y, int sample) {
@@ -1026,59 +1296,6 @@ int RendererSoft::countFrustumClipMask(glm::vec4 &clipPos) {
   if (clipPos.w < clipPos.z) mask |= FrustumClipMask::POSITIVE_Z;
   if (clipPos.w < -clipPos.z) mask |= FrustumClipMask::NEGATIVE_Z;
   return mask;
-}
-
-BoundingBox RendererSoft::triangleBoundingBox(glm::vec4 *vert, float width, float height) {
-  float minX = std::min(std::min(vert[0].x, vert[1].x), vert[2].x);
-  float minY = std::min(std::min(vert[0].y, vert[1].y), vert[2].y);
-  float maxX = std::max(std::max(vert[0].x, vert[1].x), vert[2].x);
-  float maxY = std::max(std::max(vert[0].y, vert[1].y), vert[2].y);
-
-  minX = std::max(minX - 0.5f, 0.f);
-  minY = std::max(minY - 0.5f, 0.f);
-  maxX = std::min(maxX + 0.5f, width - 1.f);
-  maxY = std::min(maxY + 0.5f, height - 1.f);
-
-  auto min = glm::vec3(minX, minY, 0.f);
-  auto max = glm::vec3(maxX, maxY, 0.f);
-  return {min, max};
-}
-
-bool RendererSoft::barycentric(glm::aligned_vec4 *vert, glm::aligned_vec4 &v0, glm::aligned_vec4 &p,
-                               glm::aligned_vec4 &bc) {
-#ifdef SOFTGL_SIMD_X86
-  // Ref: https://geometrian.com/programming/tutorials/cross-product/index.php
-  __m128 vec0 = _mm_sub_ps(_mm_load_ps(&vert[0].x), _mm_set_ps(0, p.x, v0.x, v0.x));
-  __m128 vec1 = _mm_sub_ps(_mm_load_ps(&vert[1].x), _mm_set_ps(0, p.y, v0.y, v0.y));
-
-  __m128 tmp0 = _mm_shuffle_ps(vec0, vec0, _MM_SHUFFLE(3, 0, 2, 1));
-  __m128 tmp1 = _mm_shuffle_ps(vec1, vec1, _MM_SHUFFLE(3, 1, 0, 2));
-  __m128 tmp2 = _mm_mul_ps(tmp0, vec1);
-  __m128 tmp3 = _mm_shuffle_ps(tmp2, tmp2, _MM_SHUFFLE(3, 0, 2, 1));
-  __m128 u = _mm_sub_ps(_mm_mul_ps(tmp0, tmp1), tmp3);
-
-  if (std::abs(MM_F32(u, 2)) < FLT_EPSILON) {
-    return false;
-  }
-
-  u = _mm_div_ps(u, _mm_set1_ps(MM_F32(u, 2)));
-  bc = {1.f - (MM_F32(u, 0) + MM_F32(u, 1)), MM_F32(u, 1), MM_F32(u, 0), 0.f};
-#else
-  glm::vec3 u = glm::cross(glm::vec3(vert[0]) - glm::vec3(v0.x, v0.x, p.x),
-                           glm::vec3(vert[1]) - glm::vec3(v0.y, v0.y, p.y));
-  if (std::abs(u.z) < FLT_EPSILON) {
-    return false;
-  }
-
-  u /= u.z;
-  bc = {1.f - (u.x + u.y), u.y, u.x, 0.f};
-#endif
-
-  if (bc.x < 0 || bc.y < 0 || bc.z < 0) {
-    return false;
-  }
-
-  return true;
 }
 
 void RendererSoft::interpolateVertex(VertexHolder &out, VertexHolder &v0, VertexHolder &v1, float t) {

@@ -80,12 +80,12 @@ class RendererSoft : public Renderer {
 
   void rasterizationPoint(VertexHolder *v, float pointSize);
   void rasterizationLine(VertexHolder *v0, VertexHolder *v1, float lineWidth);
-  void rasterizationTriangle(VertexHolder *v0, VertexHolder *v1, VertexHolder *v2, bool frontFacing);
   void rasterizationPolygons(std::vector<PrimitiveHolder> &primitives);
   void rasterizationPolygonsPoint(std::vector<PrimitiveHolder> &primitives);
   void rasterizationPolygonsLine(std::vector<PrimitiveHolder> &primitives);
   void rasterizationPolygonsTriangle(std::vector<PrimitiveHolder> &primitives);
-  void rasterizationPixelQuad(PixelQuadContext &quad);
+  void rasterizationTile(int tileIdx, int tileCols, PixelQuadContext &quad);
+  void shadePixelQuad(PixelQuadContext &quad);
 
   bool earlyZTest(PixelQuadContext &quad);
   void multiSampleResolve();
@@ -99,9 +99,6 @@ class RendererSoft : public Renderer {
   void perspectiveDivideImpl(VertexHolder &vertex);
   void viewportTransformImpl(VertexHolder &vertex);
   int countFrustumClipMask(glm::vec4 &clipPos);
-  BoundingBox triangleBoundingBox(glm::vec4 *vert, float width, float height);
-
-  bool barycentric(glm::aligned_vec4 *vert, glm::aligned_vec4 &v0, glm::aligned_vec4 &p, glm::aligned_vec4 &bc);
 
  private:
   Viewport viewport_{};
@@ -118,6 +115,7 @@ class RendererSoft : public Renderer {
   std::vector<PrimitiveHolder> primitives_;
 
   std::shared_ptr<float> varyings_ = nullptr;
+  size_t varyingsCap_ = 0;
   size_t varyingsCnt_ = 0;
   size_t varyingsAlignedCnt_ = 0;
   size_t varyingsAlignedSize_ = 0;
@@ -129,6 +127,9 @@ class RendererSoft : public Renderer {
 
   ThreadPool threadPool_;
   std::vector<PixelQuadContext> threadQuadCtx_;
+  std::vector<TriangleBinData> binTriangles_;
+  std::vector<std::vector<uint32_t>> tileBins_;
+  std::vector<int> activeTiles_;
 };
 
 }
