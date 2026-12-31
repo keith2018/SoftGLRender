@@ -1020,7 +1020,7 @@ BoundingBox RendererSoft::triangleBoundingBox(glm::vec4 *vert, float width, floa
 
 bool RendererSoft::barycentric(glm::aligned_vec4 *vert, glm::aligned_vec4 &v0, glm::aligned_vec4 &p,
                                glm::aligned_vec4 &bc) {
-#ifdef SOFTGL_SIMD_OPT
+#ifdef SOFTGL_SIMD_X86
   // Ref: https://geometrian.com/programming/tutorials/cross-product/index.php
   __m128 vec0 = _mm_sub_ps(_mm_load_ps(&vert[0].x), _mm_set_ps(0, p.x, v0.x, v0.x));
   __m128 vec1 = _mm_sub_ps(_mm_load_ps(&vert[1].x), _mm_set_ps(0, p.y, v0.y, v0.y));
@@ -1095,7 +1095,7 @@ void RendererSoft::interpolateBarycentric(float *varsOut,
   }
 
   bool simd_enabled = false;
-#ifdef SOFTGL_SIMD_OPT
+#if defined(SOFTGL_SIMD_X86) || defined(SOFTGL_SIMD_NEON)
   if ((PTR_ADDR(inVar0) % SOFTGL_ALIGNMENT == 0) &&
       (PTR_ADDR(inVar1) % SOFTGL_ALIGNMENT == 0) &&
       (PTR_ADDR(inVar2) % SOFTGL_ALIGNMENT == 0) &&
@@ -1117,7 +1117,7 @@ void RendererSoft::interpolateBarycentricSIMD(float *varsOut,
                                               const float *varsIn[3],
                                               size_t elemCnt,
                                               glm::aligned_vec4 &bc) {
-#ifdef SOFTGL_SIMD_OPT
+#if defined(SOFTGL_SIMD_X86)
   const float *inVar0 = varsIn[0];
   const float *inVar1 = varsIn[1];
   const float *inVar2 = varsIn[2];
@@ -1158,6 +1158,40 @@ void RendererSoft::interpolateBarycentricSIMD(float *varsOut,
     varsOut[idx] += *(inVar0 + idx) * bc[0];
     varsOut[idx] += *(inVar1 + idx) * bc[1];
     varsOut[idx] += *(inVar2 + idx) * bc[2];
+  }
+#elif defined(SOFTGL_SIMD_NEON)
+  const float *inVar0 = varsIn[0];
+  const float *inVar1 = varsIn[1];
+  const float *inVar2 = varsIn[2];
+
+  uint32_t idx = 0;
+  uint32_t end = elemCnt & (~3);
+  if (end > 0) {
+    float32x4_t bc0 = vdupq_n_f32(bc[0]);
+    float32x4_t bc1 = vdupq_n_f32(bc[1]);
+    float32x4_t bc2 = vdupq_n_f32(bc[2]);
+
+    for (; idx < end; idx += 4) {
+      float32x4_t sum = vmulq_f32(vld1q_f32(inVar0 + idx), bc0);
+      sum = vfmaq_f32(sum, vld1q_f32(inVar1 + idx), bc1);
+      sum = vfmaq_f32(sum, vld1q_f32(inVar2 + idx), bc2);
+      vst1q_f32(varsOut + idx, sum);
+    }
+  }
+
+  for (; idx < elemCnt; idx++) {
+    varsOut[idx] = 0;
+    varsOut[idx] += *(inVar0 + idx) * bc[0];
+    varsOut[idx] += *(inVar1 + idx) * bc[1];
+    varsOut[idx] += *(inVar2 + idx) * bc[2];
+  }
+#else
+  const float *inVar0 = varsIn[0];
+  const float *inVar1 = varsIn[1];
+  const float *inVar2 = varsIn[2];
+
+  for (size_t idx = 0; idx < elemCnt; idx++) {
+    varsOut[idx] = std::fma(inVar2[idx], bc[2], std::fma(inVar1[idx], bc[1], inVar0[idx] * bc[0]));
   }
 #endif
 }

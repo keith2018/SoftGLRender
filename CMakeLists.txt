@@ -46,6 +46,7 @@ set(ASSIMP_BUILD_TESTS OFF)
 set(ASSIMP_INSTALL OFF)
 set(ASSIMP_BUILD_ASSIMP_TOOLS OFF)
 set(ASSIMP_BUILD_ZLIB ON)
+set(ASSIMP_WARNINGS_AS_ERRORS OFF)
 
 set(ASSIMP_BUILD_ALL_IMPORTERS_BY_DEFAULT FALSE)
 set(ASSIMP_BUILD_OBJ_IMPORTER TRUE)
@@ -114,10 +115,31 @@ if (WIN32)
     endif ()
 endif ()
 
+# detect target CPU architecture
+set(SOFTGL_ARCH_X86 FALSE)
+if (APPLE AND CMAKE_OSX_ARCHITECTURES)
+    list(LENGTH CMAKE_OSX_ARCHITECTURES _osx_arch_count)
+    if (_osx_arch_count EQUAL 1 AND CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64")
+        set(SOFTGL_ARCH_X86 TRUE)
+    endif ()
+elseif (MSVC AND CMAKE_GENERATOR_PLATFORM)
+    string(TOLOWER "${CMAKE_GENERATOR_PLATFORM}" _target_arch)
+    if (_target_arch MATCHES "^(x64|win32|x86|amd64|x86_64)$")
+        set(SOFTGL_ARCH_X86 TRUE)
+    endif ()
+else ()
+    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _target_arch)
+    if (_target_arch MATCHES "^(x86_64|amd64|i[3-6]86|x86)$")
+        set(SOFTGL_ARCH_X86 TRUE)
+    endif ()
+endif ()
+
 if (APPLE)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -framework Cocoa -framework OpenGL -framework IOKit")
     add_compile_definitions(GL_SILENCE_DEPRECATION)
     set(LINK_LIBS ${LINK_LIBS}
+            "-framework Cocoa"
+            "-framework OpenGL"
+            "-framework IOKit"
             "${THIRD_PARTY_DIR}/vulkan/lib-macos-universal/libvulkan.1.dylib"
             "${THIRD_PARTY_DIR}/glfw/lib-macos-universal/libglfw3.a"
             )
@@ -125,19 +147,33 @@ endif ()
 
 if (UNIX AND NOT APPLE)
     find_package(OpenGL REQUIRED)
+    if (SOFTGL_ARCH_X86)
+        set(VULKAN_LINK_LIB "${THIRD_PARTY_DIR}/vulkan/lib-linux-x64/libvulkan.so.1")
+    else ()
+        find_package(Vulkan REQUIRED)
+        set(VULKAN_LINK_LIB Vulkan::Vulkan)
+    endif ()
     set(LINK_LIBS ${LINK_LIBS}
             pthread
             glfw
             OpenGL::GL
-            "${THIRD_PARTY_DIR}/vulkan/lib-linux-x64/libvulkan.so.1"
+            ${VULKAN_LINK_LIB}
             ${CMAKE_DL_LIBS}
             )
 endif ()
 
 if (MSVC)
-    target_compile_options(${TARGET_NAME} PRIVATE $<$<BOOL:${MSVC}>:/arch:AVX2 /std:c++11>)
+    if (SOFTGL_ARCH_X86)
+        target_compile_options(${TARGET_NAME} PRIVATE /arch:AVX2 /std:c++11)
+    else ()
+        target_compile_options(${TARGET_NAME} PRIVATE /std:c++11)
+    endif ()
 else ()
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mavx2 -mfma -O3")
+    if (SOFTGL_ARCH_X86)
+        target_compile_options(${TARGET_NAME} PRIVATE -mavx2 -mfma -O3)
+    else ()
+        target_compile_options(${TARGET_NAME} PRIVATE -O3)
+    endif ()
 endif ()
 
 target_link_libraries(${TARGET_NAME} ${LINK_LIBS})
@@ -155,7 +191,11 @@ add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
 
         COMMAND ${CMAKE_COMMAND} -E copy_directory
         ${CMAKE_CURRENT_SOURCE_DIR}/cache $<TARGET_FILE_DIR:${TARGET_NAME}>/cache
-
-        COMMAND ${CMAKE_COMMAND} -E copy
-        ${THIRD_PARTY_DIR}/renderdoc/renderdoc.dll $<TARGET_FILE_DIR:${TARGET_NAME}>/renderdoc.dll
         )
+
+if (WIN32)
+    add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy
+            ${THIRD_PARTY_DIR}/renderdoc/renderdoc.dll $<TARGET_FILE_DIR:${TARGET_NAME}>/renderdoc.dll
+            )
+endif ()
