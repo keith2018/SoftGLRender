@@ -61,7 +61,7 @@ class RendererSoft : public Renderer {
   void processFaceCulling();
   void processRasterization();
   void processFragmentShader(glm::vec4 &screenPos, bool frontFacing, void *varyings, ShaderProgramSoft *shader);
-  void processPerSampleOperations(int x, int y, float depth, const glm::vec4 &color, int sample);
+  void processPerSampleOperations(int x, int y, float depth, const glm::vec4 &color, int sample, bool skipDepthTest = false);
   bool processDepthTest(int x, int y, float depth, int sample, bool skipWrite);
   void processColorBlending(int x, int y, glm::vec4 &color, int sample);
 

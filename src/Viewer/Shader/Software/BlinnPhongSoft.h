@@ -173,14 +173,37 @@ class FS : public ShaderBlinnPhong {
     float shadow = 0.0f;
 
     // PCF
-    glm::vec2 pixelOffset = 1.0f / (glm::vec2) textureSize(u->u_shadowMap, 0);
-    for (int x = -1; x <= 1; ++x) {
-      for (int y = -1; y <= 1; ++y) {
-        float pcfDepth = texture(u->u_shadowMap, glm::vec2(projCoords) + glm::vec2(x, y) * pixelOffset);
-        if (u->u_reverseZ) {
-          shadow += currentDepth + bias < pcfDepth ? 1.0f : 0.0f;
-        } else {
-          shadow += currentDepth - bias > pcfDepth ? 1.0f : 0.0f;
+    auto *shadowBuf = u->u_shadowMap->getTexture()->getImage().getBuffer(0)->buffer.get();
+    int w = (int) shadowBuf->getWidth();
+    int h = (int) shadowBuf->getHeight();
+    int cx = (int) std::floor(projCoords.x * (float) w);
+    int cy = (int) std::floor(projCoords.y * (float) h);
+    if (shadowBuf->isLinear() && cx >= 1 && cx + 1 < w && cy >= 1 && cy + 1 < h) {
+      const float *data = shadowBuf->getRawDataPtr();
+      size_t stride = shadowBuf->getInnerWidth();
+      if (u->u_reverseZ) {
+        float threshold = currentDepth + bias;
+        for (int dy = -1; dy <= 1; ++dy) {
+          const float *row = data + (size_t) (cy + dy) * stride + cx;
+          shadow += (threshold < row[-1]) + (threshold < row[0]) + (threshold < row[1]);
+        }
+      } else {
+        float threshold = currentDepth - bias;
+        for (int dy = -1; dy <= 1; ++dy) {
+          const float *row = data + (size_t) (cy + dy) * stride + cx;
+          shadow += (threshold > row[-1]) + (threshold > row[0]) + (threshold > row[1]);
+        }
+      }
+    } else {
+      glm::vec2 pixelOffset = 1.0f / glm::vec2((float) w, (float) h);
+      for (int x = -1; x <= 1; ++x) {
+        for (int y = -1; y <= 1; ++y) {
+          float pcfDepth = texture(u->u_shadowMap, glm::vec2(projCoords) + glm::vec2(x, y) * pixelOffset);
+          if (u->u_reverseZ) {
+            shadow += currentDepth + bias < pcfDepth ? 1.0f : 0.0f;
+          } else {
+            shadow += currentDepth - bias > pcfDepth ? 1.0f : 0.0f;
+          }
         }
       }
     }
@@ -190,7 +213,6 @@ class FS : public ShaderBlinnPhong {
 
   void shaderMain() override {
     const static float pointLightRangeInverse = 1.0f / 5.f;
-    const static float specularExponent = 128.f;
 
     glm::vec4 baseColor;
     if (def->ALBEDO_MAP) {
@@ -224,7 +246,15 @@ class FS : public ShaderBlinnPhong {
       glm::vec3 cameraDirection = normalize(v->v_cameraDirection);
       glm::vec3 halfVector = normalize(lightDirection + cameraDirection);
       float specularAngle = glm::max(dot(N, halfVector), 0.0f);
-      specularColor = u->u_kSpecular * glm::vec3(glm::pow(specularAngle, specularExponent));
+      float spec = specularAngle;
+      spec *= spec;
+      spec *= spec;
+      spec *= spec;
+      spec *= spec;
+      spec *= spec;
+      spec *= spec;
+      spec *= spec;  // pow(specularAngle, 128)
+      specularColor = u->u_kSpecular * glm::vec3(spec);
 
       if (u->u_enableShadow) {
         // calculate shadow

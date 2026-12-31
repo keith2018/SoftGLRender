@@ -218,10 +218,14 @@ T BaseSampler<T>::sampleNearest(Buffer<T> *buffer,
                                 WrapMode wrap,
                                 glm::ivec2 &offset,
                                 T border) {
-  glm::vec2 texUV = uv * glm::vec2(buffer->getWidth(), buffer->getHeight());
-  auto x = (int) glm::floor(texUV.x) + offset.x;
-  auto y = (int) glm::floor(texUV.y) + offset.y;
+  int w = (int) buffer->getWidth();
+  int h = (int) buffer->getHeight();
+  auto x = (int) std::floor(uv.x * (float) w) + offset.x;
+  auto y = (int) std::floor(uv.y * (float) h) + offset.y;
 
+  if (buffer->isLinear() && x >= 0 && x < w && y >= 0 && y < h) {
+    return buffer->getRawDataPtr()[(size_t) y * buffer->getInnerWidth() + x];
+  }
   return pixelWithWrapMode(buffer, x, y, wrap, border);
 }
 
@@ -253,16 +257,33 @@ void BaseSampler<T>::sampleBufferBilinear(Buffer<T> *buffer_out, Buffer<T> *buff
 
 template<typename T>
 T BaseSampler<T>::samplePixelBilinear(Buffer<T> *buffer, glm::vec2 uv, WrapMode wrap, T border) {
-  auto x = (int) glm::floor(uv.x - 0.5f);
-  auto y = (int) glm::floor(uv.y - 0.5f);
+  float fx = uv.x - 0.5f;
+  float fy = uv.y - 0.5f;
+  int x = (int) std::floor(fx);
+  int y = (int) std::floor(fy);
+  float ux = fx - (float) x;
+  float uy = fy - (float) y;
 
-  auto s1 = pixelWithWrapMode(buffer, x, y, wrap, border);
-  auto s2 = pixelWithWrapMode(buffer, x + 1, y, wrap, border);
-  auto s3 = pixelWithWrapMode(buffer, x, y + 1, wrap, border);
-  auto s4 = pixelWithWrapMode(buffer, x + 1, y + 1, wrap, border);
+  int w = (int) buffer->getWidth();
+  int h = (int) buffer->getHeight();
+  T s1, s2, s3, s4;
+  if (buffer->isLinear() && x >= 0 && x + 1 < w && y >= 0 && y + 1 < h) {
+    const T *data = buffer->getRawDataPtr();
+    size_t stride = buffer->getInnerWidth();
+    const T *row0 = data + (size_t) y * stride + x;
+    const T *row1 = row0 + stride;
+    s1 = row0[0];
+    s2 = row0[1];
+    s3 = row1[0];
+    s4 = row1[1];
+  } else {
+    s1 = pixelWithWrapMode(buffer, x, y, wrap, border);
+    s2 = pixelWithWrapMode(buffer, x + 1, y, wrap, border);
+    s3 = pixelWithWrapMode(buffer, x, y + 1, wrap, border);
+    s4 = pixelWithWrapMode(buffer, x + 1, y + 1, wrap, border);
+  }
 
-  glm::vec2 f = glm::fract(uv - glm::vec2(0.5f));
-  return glm::mix(glm::mix(s1, s2, f.x), glm::mix(s3, s4, f.x), f.y);
+  return glm::mix(glm::mix(s1, s2, ux), glm::mix(s3, s4, ux), uy);
 }
 
 template<typename T>

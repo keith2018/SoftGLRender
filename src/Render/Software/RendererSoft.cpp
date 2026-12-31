@@ -355,9 +355,9 @@ void RendererSoft::processFragmentShader(glm::vec4 &screenPos,
   shader->execFragmentShader();
 }
 
-void RendererSoft::processPerSampleOperations(int x, int y, float depth, const glm::vec4 &color, int sample) {
+void RendererSoft::processPerSampleOperations(int x, int y, float depth, const glm::vec4 &color, int sample, bool skipDepthTest) {
   // depth test
-  if (!processDepthTest(x, y, depth, sample, false)) {
+  if (!skipDepthTest && !processDepthTest(x, y, depth, sample, false)) {
     return;
   }
 
@@ -733,9 +733,9 @@ void RendererSoft::rasterizationTriangle(VertexHolder *v0, VertexHolder *v1, Ver
 #ifdef RASTER_MULTI_THREAD
       threadPool_.pushTask([&, vert, bounds, blockSize, blockX, blockY](int thread_id) {
         // init pixel quad
-        auto pixelQuad = threadQuadCtx_[thread_id];
+        auto &pixelQuad = threadQuadCtx_[thread_id];
 #else
-        auto pixelQuad = threadQuadCtx_[0];
+        auto &pixelQuad = threadQuadCtx_[0];
 #endif
         pixelQuad.frontFacing = frontFacing;
 
@@ -774,7 +774,8 @@ void RendererSoft::rasterizationPixelQuad(PixelQuadContext &quad) {
 
   // barycentric
   for (auto &pixel : quad.pixels) {
-    for (auto &sample : pixel.samples) {
+    for (int i = 0; i < pixel.sampleSize; i++) {
+      auto &sample = pixel.samples[i];
       sample.inside = barycentric(vert, v0, sample.position, sample.barycentric);
     }
     pixel.InitCoverage();
@@ -784,14 +785,38 @@ void RendererSoft::rasterizationPixelQuad(PixelQuadContext &quad) {
     return;
   }
 
+  // depth-only fast path (e.g. shadow map pass)
+  if (!fboColor_) {
+    for (auto &pixel : quad.pixels) {
+      if (!pixel.inside) {
+        continue;
+      }
+      int cnt = pixel.sampleCount > 1 ? pixel.sampleCount : 1;
+      for (int idx = 0; idx < cnt; idx++) {
+        auto &sample = pixel.samples[idx];
+        if (!sample.inside) {
+          continue;
+        }
+        sample.position.z = glm::dot(sample.barycentric, quad.vertPosFlat[2]);
+        if (sample.position.z < viewport_.absMinDepth || sample.position.z > viewport_.absMaxDepth) {
+          continue;
+        }
+        processDepthTest(sample.fboCoord.x, sample.fboCoord.y, sample.position.z, idx, false);
+      }
+    }
+    return;
+  }
+
   for (auto &pixel : quad.pixels) {
-    for (auto &sample : pixel.samples) {
+    for (int i = 0; i < pixel.sampleSize; i++) {
+      auto &sample = pixel.samples[i];
       if (!sample.inside) {
         continue;
       }
 
       // interpolate z, w
-      interpolateBarycentric(&sample.position.z, quad.vertZ, 2, sample.barycentric);
+      sample.position.z = glm::dot(sample.barycentric, quad.vertPosFlat[2]);
+      sample.position.w = glm::dot(sample.barycentric, quad.vertPosFlat[3]);
 
       // depth clipping
       if (sample.position.z < viewport_.absMinDepth || sample.position.z > viewport_.absMaxDepth) {
@@ -804,7 +829,8 @@ void RendererSoft::rasterizationPixelQuad(PixelQuadContext &quad) {
   }
 
   // early z
-  if (earlyZ_ && renderState_->depthTest) {
+  const bool earlyZActive = earlyZ_ && renderState_->depthTest;
+  if (earlyZActive) {
     if (!earlyZTest(quad)) {
       return;
     }
@@ -841,11 +867,11 @@ void RendererSoft::rasterizationPixelQuad(PixelQuadContext &quad) {
         if (!sample.inside) {
           continue;
         }
-        processPerSampleOperations(sample.fboCoord.x, sample.fboCoord.y, sample.position.z, builtIn.FragColor, idx);
+        processPerSampleOperations(sample.fboCoord.x, sample.fboCoord.y, sample.position.z, builtIn.FragColor, idx, earlyZActive);
       }
     } else {
       auto &sample = *pixel.sampleShading;
-      processPerSampleOperations(sample.fboCoord.x, sample.fboCoord.y, sample.position.z, builtIn.FragColor, 0);
+      processPerSampleOperations(sample.fboCoord.x, sample.fboCoord.y, sample.position.z, builtIn.FragColor, 0, earlyZActive);
     }
   }
 }
@@ -862,7 +888,7 @@ bool RendererSoft::earlyZTest(PixelQuadContext &quad) {
         if (!sample.inside) {
           continue;
         }
-        sample.inside = processDepthTest(sample.fboCoord.x, sample.fboCoord.y, sample.position.z, idx, true);
+        sample.inside = processDepthTest(sample.fboCoord.x, sample.fboCoord.y, sample.position.z, idx, false);
         if (sample.inside) {
           inside = true;
         }
@@ -870,7 +896,7 @@ bool RendererSoft::earlyZTest(PixelQuadContext &quad) {
       pixel.inside = inside;
     } else {
       auto &sample = *pixel.sampleShading;
-      sample.inside = processDepthTest(sample.fboCoord.x, sample.fboCoord.y, sample.position.z, 0, true);
+      sample.inside = processDepthTest(sample.fboCoord.x, sample.fboCoord.y, sample.position.z, 0, false);
       pixel.inside = sample.inside;
     }
   }

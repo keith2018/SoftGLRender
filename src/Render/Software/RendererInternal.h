@@ -73,7 +73,7 @@ class PixelContext {
     sampleCount = sample_cnt;
     coverage = 0;
     if (sampleCount > 1) {
-      samples.resize(sampleCount + 1);  // store center sample at end
+      sampleSize = sampleCount + 1;  // store center sample at end
       if (sampleCount == 4) {
         for (int i = 0; i < sampleCount; i++) {
           samples[i].fboCoord = glm::ivec2(x, y);
@@ -84,10 +84,11 @@ class PixelContext {
         samples[4].position = glm::vec4(x + 0.5f, y + 0.5f, 0.f, 0.f);
         sampleShading = &samples[4];
       } else {
+        sampleSize = 0;
         // not support
       }
     } else {
-      samples.resize(1);
+      sampleSize = 1;
       samples[0].fboCoord = glm::ivec2(x, y);
       samples[0].position = glm::vec4(x + 0.5f, y + 0.5f, 0.f, 0.f);
       sampleShading = &samples[0];
@@ -98,7 +99,7 @@ class PixelContext {
     if (sampleCount > 1) {
       coverage = 0;
       inside = false;
-      for (int i = 0; i < samples.size() - 1; i++) {
+      for (int i = 0; i < sampleSize - 1; i++) {
         if (samples[i].inside) {
           coverage++;
         }
@@ -115,9 +116,9 @@ class PixelContext {
     if (sampleShading->inside) {
       return;
     }
-    for (auto &sample : samples) {
-      if (sample.inside) {
-        sampleShading = &sample;
+    for (int i = 0; i < sampleSize; i++) {
+      if (samples[i].inside) {
+        sampleShading = &samples[i];
         break;
       }
     }
@@ -126,8 +127,9 @@ class PixelContext {
  public:
   bool inside = false;
   float *varyingsFrag = nullptr;
-  std::vector<SampleContext> samples;
+  SampleContext samples[5];
   SampleContext *sampleShading = nullptr;
+  int sampleSize = 0;
   int sampleCount = 0;
   int coverage = 0;
 };

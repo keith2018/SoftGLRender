@@ -198,12 +198,43 @@ class FS : public ShaderPbrIBL {
   }
 
   static glm::vec3 FresnelSchlick(float cosTheta, glm::vec3 F0) {
-    return F0 + (1.0f - F0) * glm::pow(glm::clamp(1.0f - cosTheta, 0.0f, 1.0f), 5.0f);
+    float x = glm::clamp(1.0f - cosTheta, 0.0f, 1.0f);
+    float x2 = x * x;
+    return F0 + (1.0f - F0) * (x2 * x2 * x);
   }
 
   static glm::vec3 FresnelSchlickRoughness(float cosTheta, glm::vec3 F0, float roughness) {
-    return F0
-        + (glm::max(glm::vec3(1.0f - roughness), F0) - F0) * glm::pow(glm::clamp(1.0f - cosTheta, 0.0f, 1.0f), 5.0f);
+    float x = glm::clamp(1.0f - cosTheta, 0.0f, 1.0f);
+    float x2 = x * x;
+    return F0 + (glm::max(glm::vec3(1.0f - roughness), F0) - F0) * (x2 * x2 * x);
+  }
+
+  static inline float fastPow22(float c) {
+    static const struct Lut {
+      float data[1025];
+      Lut() {
+        for (int i = 0; i <= 1024; i++) {
+          data[i] = std::pow((float) i / 1024.f, 2.2f);
+        }
+      }
+    } lut;
+    if (c <= 0.f) return 0.f;
+    if (c >= 1.f) return 1.f;
+    return lut.data[(int) (c * 1024.f + 0.5f)];
+  }
+
+  static inline float fastInvPow22(float c) {
+    static const struct Lut {
+      float data[1025];
+      Lut() {
+        for (int i = 0; i <= 1024; i++) {
+          data[i] = std::pow((float) i / 1024.f, 2.0f / 2.2f);
+        }
+      }
+    } lut;
+    if (c <= 0.f) return 0.f;
+    if (c >= 1.f) return 1.f;
+    return lut.data[(int) (std::sqrt(c) * 1024.f + 0.5f)];
   }
 
   static glm::vec3 EnvBRDFApprox(glm::vec3 SpecularColor, float Roughness, float NdotV) {
@@ -232,7 +263,7 @@ class FS : public ShaderPbrIBL {
       albedo_rgba = u->u_baseColor;
     }
 
-    glm::vec3 albedo = glm::pow(glm::vec3(albedo_rgba), glm::vec3(2.2f));
+    glm::vec3 albedo(fastPow22(albedo_rgba.r), fastPow22(albedo_rgba.g), fastPow22(albedo_rgba.b));
 
     float metallic = 0.0f;
     float roughness = 1.0f;
@@ -310,7 +341,7 @@ class FS : public ShaderPbrIBL {
 
     glm::vec3 color = ambient + Lo;
     // gamma correct
-    color = pow(color, glm::vec3(1.0f / 2.2f));
+    color = glm::vec3(fastInvPow22(color.r), fastInvPow22(color.g), fastInvPow22(color.b));
 
     // emissive
     glm::vec3 emissive = glm::vec3(0.f);

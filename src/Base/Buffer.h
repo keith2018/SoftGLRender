@@ -83,10 +83,18 @@ class Buffer {
     return height_;
   }
 
+  inline size_t getInnerWidth() const {
+    return innerWidth_;
+  }
+
+  inline bool isLinear() const {
+    return layout_ == Layout_Linear;
+  }
+
   inline T *get(size_t x, size_t y) {
     T *ptr = data_.get();
     if (ptr != nullptr && x < width_ && y < height_) {
-      return &ptr[convertIndex(x, y)];
+      return (layout_ == Layout_Linear) ? &ptr[x + y * innerWidth_] : &ptr[convertIndex(x, y)];
     }
     return nullptr;
   }
@@ -94,7 +102,11 @@ class Buffer {
   inline void set(size_t x, size_t y, const T &pixel) {
     T *ptr = data_.get();
     if (ptr != nullptr && x < width_ && y < height_) {
-      ptr[convertIndex(x, y)] = pixel;
+      if (layout_ == Layout_Linear) {
+        ptr[x + y * innerWidth_] = pixel;
+      } else {
+        ptr[convertIndex(x, y)] = pixel;
+      }
     }
   }
 
@@ -135,6 +147,7 @@ class Buffer {
   size_t innerHeight_ = 0;
   std::shared_ptr<T> data_ = nullptr;
   size_t dataSize_ = 0;
+  BufferLayout layout_ = Layout_Linear;
 };
 
 template<typename T>
@@ -142,6 +155,7 @@ class TiledBuffer : public Buffer<T> {
  public:
 
   void initLayout() override {
+    this->layout_ = Layout_Tiled;
     tileWidth_ = (this->width_ + tileSize_ - 1) / tileSize_;
     tileHeight_ = (this->height_ + tileSize_ - 1) / tileSize_;
     this->innerWidth_ = tileWidth_ * tileSize_;
@@ -173,6 +187,7 @@ class MortonBuffer : public Buffer<T> {
  public:
 
   void initLayout() override {
+    this->layout_ = Layout_Morton;
     tileWidth_ = (this->width_ + tileSize_ - 1) / tileSize_;
     tileHeight_ = (this->height_ + tileSize_ - 1) / tileSize_;
     this->innerWidth_ = tileWidth_ * tileSize_;

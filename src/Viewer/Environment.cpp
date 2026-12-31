@@ -199,7 +199,6 @@ std::string IBLGenerator::getTextureHashKey(std::shared_ptr<Texture> &tex) {
 }
 
 std::string IBLGenerator::getCacheFilePath(const std::string &hashKey) {
-  // TODO make directories if not exist
   return IBL_TEX_CACHE_DIR + hashKey + ".tex";
 }
 
@@ -229,6 +228,7 @@ void IBLGenerator::storeToCache(std::shared_ptr<Texture> &tex) {
   }
 
   // TODO check md5
+  FileUtils::createDirectories(IBL_TEX_CACHE_DIR);
   auto cacheFilePath = getCacheFilePath(getTextureHashKey(tex));
   if (tex->format == TextureFormat_RGBA8) {
     auto *texSoft = dynamic_cast<TextureSoft<RGBA> *>(tex.get());
