@@ -5,7 +5,10 @@ set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
 set(CMAKE_CXX_STANDARD 11)
 
 set(TARGET_NAME SoftGLRender)
+set(CORE_LIB_NAME SoftGLCore)
 set(THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+
+option(SOFTGL_BUILD_TESTS "Build SoftGLRender functional tests" ON)
 
 # enable SIMD
 add_definitions("-DSOFTGL_SIMD_OPT")
@@ -78,17 +81,29 @@ file(GLOB SOFTGL_SRC
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Viewer/Shader/Software/*.cpp
         )
 
+set(SOFTGL_APP_SRC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Viewer/Main.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Viewer/ConfigPanel.cpp
+        )
+
+set(SOFTGL_CORE_SRC ${SOFTGL_SRC})
+list(REMOVE_ITEM SOFTGL_CORE_SRC ${SOFTGL_APP_SRC})
+
 # imgui src
 file(GLOB IMGUI_SRC
         ${THIRD_PARTY_DIR}/imgui/imgui/*.cpp
         )
 
-add_executable(${TARGET_NAME}
-        "${SOFTGL_SRC}"
-        "${IMGUI_SRC}"
+add_library(${CORE_LIB_NAME} STATIC
+        ${SOFTGL_CORE_SRC}
         "${THIRD_PARTY_DIR}/glad/src/glad.c"
         "${THIRD_PARTY_DIR}/json11/json11.cpp"
         "${THIRD_PARTY_DIR}/md5/md5.c"
+        )
+
+add_executable(${TARGET_NAME}
+        ${SOFTGL_APP_SRC}
+        ${IMGUI_SRC}
         )
 
 set(LINK_LIBS
@@ -164,19 +179,23 @@ endif ()
 
 if (MSVC)
     if (SOFTGL_ARCH_X86)
-        target_compile_options(${TARGET_NAME} PRIVATE /arch:AVX2 /std:c++11)
+        set(SOFTGL_COMPILE_OPTS /arch:AVX2 /std:c++11)
     else ()
-        target_compile_options(${TARGET_NAME} PRIVATE /std:c++11)
+        set(SOFTGL_COMPILE_OPTS /std:c++11)
     endif ()
 else ()
     if (SOFTGL_ARCH_X86)
-        target_compile_options(${TARGET_NAME} PRIVATE -mavx2 -mfma -O3)
+        set(SOFTGL_COMPILE_OPTS -mavx2 -mfma -O3)
     else ()
-        target_compile_options(${TARGET_NAME} PRIVATE -O3)
+        set(SOFTGL_COMPILE_OPTS -O3)
     endif ()
 endif ()
 
-target_link_libraries(${TARGET_NAME} ${LINK_LIBS})
+target_compile_options(${CORE_LIB_NAME} PRIVATE ${SOFTGL_COMPILE_OPTS})
+target_compile_options(${TARGET_NAME} PRIVATE ${SOFTGL_COMPILE_OPTS})
+
+target_link_libraries(${CORE_LIB_NAME} PUBLIC ${LINK_LIBS})
+target_link_libraries(${TARGET_NAME} PRIVATE ${CORE_LIB_NAME})
 
 # output dir
 set(EXECUTABLE_OUTPUT_PATH ${CMAKE_CURRENT_SOURCE_DIR}/bin)
@@ -198,4 +217,9 @@ if (WIN32)
             COMMAND ${CMAKE_COMMAND} -E copy
             ${THIRD_PARTY_DIR}/renderdoc/renderdoc.dll $<TARGET_FILE_DIR:${TARGET_NAME}>/renderdoc.dll
             )
+endif ()
+
+if (SOFTGL_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
 endif ()
