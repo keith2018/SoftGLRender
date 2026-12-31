@@ -1139,8 +1139,8 @@ void RendererSoft::interpolateBarycentricSIMD(float *varsOut,
     }
   }
 
-  end = (elemCnt - idx) & (~3);
-  if (end > 0) {
+  end = idx + ((elemCnt - idx) & (~3));
+  if (end > idx) {
     __m128 bc0 = _mm_set1_ps(bc[0]);
     __m128 bc1 = _mm_set1_ps(bc[1]);
     __m128 bc2 = _mm_set1_ps(bc[2]);
