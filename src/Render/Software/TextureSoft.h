@@ -123,12 +123,25 @@ class TextureSoft : public Texture {
       return;
     }
 
+    const bool readOnlySampler =
+        (usage & (TextureUsage_AttachmentColor | TextureUsage_AttachmentDepth | TextureUsage_RendererOutput)) == 0;
+
     for (int i = 0; i < layerCount_; i++) {
       images_[i].levels.resize(1);
       images_[i].levels[0] = std::make_shared<ImageBufferSoft<T>>(buffers[i]);
 
       if (useMipmaps) {
         images_[i].generateMipmap();
+      }
+
+      // Swizzle large read-only mip levels (>= 256x256) into 4x4 tiles (64B/tile for RGBA8) for cache locality.
+      if (readOnlySampler) {
+        for (auto &lvl : images_[i].levels) {
+          if (lvl && lvl->buffer && lvl->buffer->isLinear() &&
+              lvl->width >= 256 && lvl->height >= 256) {
+            lvl->buffer = Buffer<T>::makeTiled4x4FromLinear(*lvl->buffer);
+          }
+        }
       }
     }
   }
@@ -232,9 +245,22 @@ class TextureSoft : public Texture {
       return;
     }
 
-    void *pixels = image.getBuffer(level)->buffer->getRawDataPtr();
+    auto &buf = image.getBuffer(level)->buffer;
     auto levelWidth = (int32_t) getLevelWidth(level);
     auto levelHeight = (int32_t) getLevelHeight(level);
+
+    std::vector<T> linearStorage;
+    void *pixels = buf->getRawDataPtr();
+    if (!buf->isLinear()) {
+      linearStorage.resize((size_t) levelWidth * levelHeight);
+      for (int32_t y = 0; y < levelHeight; y++) {
+        for (int32_t x = 0; x < levelWidth; x++) {
+          T *p = buf->get(x, y);
+          linearStorage[(size_t) y * levelWidth + x] = p ? *p : T(0);
+        }
+      }
+      pixels = linearStorage.data();
+    }
 
     // convert float to rgba
     if (format == TextureFormat_FLOAT32) {

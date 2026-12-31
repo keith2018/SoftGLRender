@@ -97,9 +97,21 @@ class ShaderProgramSoft : public ShaderProgram {
     fragmentShader_->prepareExecMain();
   }
 
+  inline bool supportsQuadShading() const {
+    return fragmentShader_->supportsQuadShading();
+  }
+
   inline void execFragmentShader() {
-    fragmentShader_->setupSamplerDerivative();
     fragmentShader_->shaderMain();
+  }
+
+  inline void execFragmentQuad(void *const varyings[4],
+                               const glm::vec4 fragCoords[4],
+                               bool frontFacing,
+                               uint8_t activeMask,
+                               glm::vec4 outColors[4],
+                               bool outDiscard[4]) {
+    fragmentShader_->shaderMainQuad(varyings, fragCoords, frontFacing, activeMask, outColors, outDiscard);
   }
 
   inline std::shared_ptr<ShaderProgramSoft> clone() const {

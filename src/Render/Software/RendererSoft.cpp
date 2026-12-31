@@ -1114,7 +1114,46 @@ void RendererSoft::shadePixelQuad(PixelQuadContext &quad) {
                            pixel.sampleShading->barycentric);
   }
 
-  // pixel shading
+  // pixel shading (4-wide quad SIMD fast path when shader supports it)
+  auto *shader = quad.shaderProgram.get();
+  if (shader->supportsQuadShading()) {
+    uint8_t activeMask = 0;
+    void *varyingsPtr[4];
+    glm::vec4 fragCoords[4];
+    for (int i = 0; i < 4; i++) {
+      auto &pixel = quad.pixels[i];
+      varyingsPtr[i] = pixel.varyingsFrag;
+      fragCoords[i] = pixel.sampleShading->position;
+      if (pixel.inside) {
+        activeMask |= (uint8_t) (1u << i);
+      }
+    }
+
+    glm::vec4 outColors[4];
+    bool outDiscard[4] = {false, false, false, false};
+    shader->execFragmentQuad(varyingsPtr, fragCoords, quad.frontFacing, activeMask, outColors, outDiscard);
+
+    for (int i = 0; i < 4; i++) {
+      auto &pixel = quad.pixels[i];
+      if (!pixel.inside || outDiscard[i]) {
+        continue;
+      }
+      if (pixel.sampleCount > 1) {
+        for (int idx = 0; idx < pixel.sampleCount; idx++) {
+          auto &sample = pixel.samples[idx];
+          if (!sample.inside) {
+            continue;
+          }
+          processPerSampleOperations(sample.fboCoord.x, sample.fboCoord.y, sample.position.z, outColors[i], idx, earlyZActive);
+        }
+      } else {
+        auto &sample = *pixel.sampleShading;
+        processPerSampleOperations(sample.fboCoord.x, sample.fboCoord.y, sample.position.z, outColors[i], 0, earlyZActive);
+      }
+    }
+    return;
+  }
+
   for (auto &pixel : quad.pixels) {
     if (!pixel.inside) {
       continue;
@@ -1124,10 +1163,10 @@ void RendererSoft::shadePixelQuad(PixelQuadContext &quad) {
     processFragmentShader(pixel.sampleShading->position,
                           quad.frontFacing,
                           pixel.varyingsFrag,
-                          quad.shaderProgram.get());
+                          shader);
 
     // sample coverage
-    auto &builtIn = quad.shaderProgram->getShaderBuiltin();
+    auto &builtIn = shader->getShaderBuiltin();
 
     // per-sample operations
     if (pixel.sampleCount > 1) {

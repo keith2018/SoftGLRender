@@ -132,118 +132,73 @@ class FS : public ShaderBlinnPhong {
     return offsetof(ShaderVaryings, v_texCoord);
   }
 
-  void setupSamplerDerivative() override {
-    if (def->ALBEDO_MAP) {
-      u->u_albedoMap->setLodFunc(&texLodFunc);
-    }
-    if (def->NORMAL_MAP) {
-      u->u_normalMap->setLodFunc(&texLodFunc);
-    }
-    if (def->EMISSIVE_MAP) {
-      u->u_emissiveMap->setLodFunc(&texLodFunc);
-    }
-    if (def->AO_MAP) {
-      u->u_aoMap->setLodFunc(&texLodFunc);
-    }
-  }
+  bool supportsQuadShading() const override { return true; }
 
-  glm::vec3 GetNormalFromMap() {
+  glm::vec3 computeNormal(const ShaderVaryings &var, const glm::vec4 &normalSample) const {
     if (def->NORMAL_MAP) {
-      glm::vec3 N = glm::normalize(v->v_normal);
-      glm::vec3 T = glm::normalize(v->v_tangent);
+      glm::vec3 N = glm::normalize(var.v_normal);
+      glm::vec3 T = glm::normalize(var.v_tangent);
       T = glm::normalize(T - glm::dot(T, N) * N);
       glm::vec3 B = glm::cross(T, N);
-      glm::mat3 TBN = glm::mat3(T, B, N);
-
-      glm::vec3 tangentNormal = glm::vec3(texture(u->u_normalMap, v->v_texCoord)) * 2.0f - 1.0f;
-      return glm::normalize(TBN * tangentNormal);
-    } else {
-      return glm::normalize(v->v_normalVector);
+      glm::vec3 tangentNormal = glm::vec3(normalSample) * 2.0f - 1.0f;
+      return glm::normalize(glm::mat3(T, B, N) * tangentNormal);
     }
+    return glm::normalize(var.v_normalVector);
   }
 
-  float ShadowCalculation(glm::vec4 fragPos, glm::vec3 normal) {
+  float ShadowCalculation(const ShaderVaryings &var, glm::vec4 fragPos, glm::vec3 normal) const {
     glm::vec3 projCoords = glm::vec3(fragPos) / fragPos.w;
     float currentDepth = projCoords.z;
     if (currentDepth < 0.f || currentDepth > 1.f) {
       return 0.0f;
     }
 
-    float bias = glm::max(depthBiasCoeff * (1.0f - glm::dot(normal, glm::normalize(v->v_lightDirection))), depthBiasMin);
-    float shadow = 0.0f;
+    float bias = glm::max(depthBiasCoeff * (1.0f - glm::dot(normal, glm::normalize(var.v_lightDirection))), depthBiasMin);
 
-    // PCF
     auto *shadowBuf = u->u_shadowMap->getTexture()->getImage().getBuffer(0)->buffer.get();
     int w = (int) shadowBuf->getWidth();
     int h = (int) shadowBuf->getHeight();
     int cx = (int) std::floor(projCoords.x * (float) w);
     int cy = (int) std::floor(projCoords.y * (float) h);
     if (shadowBuf->isLinear() && cx >= 1 && cx + 1 < w && cy >= 1 && cy + 1 < h) {
-      const float *data = shadowBuf->getRawDataPtr();
-      size_t stride = shadowBuf->getInnerWidth();
-      if (u->u_reverseZ) {
-        float threshold = currentDepth + bias;
-        for (int dy = -1; dy <= 1; ++dy) {
-          const float *row = data + (size_t) (cy + dy) * stride + cx;
-          shadow += (threshold < row[-1]) + (threshold < row[0]) + (threshold < row[1]);
-        }
-      } else {
-        float threshold = currentDepth - bias;
-        for (int dy = -1; dy <= 1; ++dy) {
-          const float *row = data + (size_t) (cy + dy) * stride + cx;
-          shadow += (threshold > row[-1]) + (threshold > row[0]) + (threshold > row[1]);
-        }
-      }
-    } else {
-      glm::vec2 pixelOffset = 1.0f / glm::vec2((float) w, (float) h);
-      for (int x = -1; x <= 1; ++x) {
-        for (int y = -1; y <= 1; ++y) {
-          float pcfDepth = texture(u->u_shadowMap, glm::vec2(projCoords) + glm::vec2(x, y) * pixelOffset);
-          if (u->u_reverseZ) {
-            shadow += currentDepth + bias < pcfDepth ? 1.0f : 0.0f;
-          } else {
-            shadow += currentDepth - bias > pcfDepth ? 1.0f : 0.0f;
-          }
+      float threshold = u->u_reverseZ ? (currentDepth + bias) : (currentDepth - bias);
+      return simdShadowPCF3x3(shadowBuf->getRawDataPtr(), shadowBuf->getInnerWidth(), cx, cy, threshold, u->u_reverseZ != 0);
+    }
+
+    float shadow = 0.0f;
+    glm::vec2 pixelOffset = 1.0f / glm::vec2((float) w, (float) h);
+    for (int x = -1; x <= 1; ++x) {
+      for (int y = -1; y <= 1; ++y) {
+        float pcfDepth = texture(u->u_shadowMap, glm::vec2(projCoords) + glm::vec2(x, y) * pixelOffset);
+        if (u->u_reverseZ) {
+          shadow += currentDepth + bias < pcfDepth ? 1.0f : 0.0f;
+        } else {
+          shadow += currentDepth - bias > pcfDepth ? 1.0f : 0.0f;
         }
       }
     }
-    shadow /= 9.0f;
-    return shadow;
+    return shadow * (1.0f / 9.0f);
   }
 
-  void shaderMain() override {
-    const static float pointLightRangeInverse = 1.0f / 5.f;
-
-    glm::vec4 baseColor;
-    if (def->ALBEDO_MAP) {
-      baseColor = texture(u->u_albedoMap, v->v_texCoord);
-    } else {
-      baseColor = u->u_baseColor;
-    }
-
-    glm::vec3 N = GetNormalFromMap();
-
-    // ambient
-    float ao = 1.f;
-    if (def->AO_MAP) {
-      ao = texture(u->u_aoMap, v->v_texCoord).r;
-    }
+  glm::vec4 shadePixel(const ShaderVaryings &var,
+                       const glm::vec4 &baseColor,
+                       const glm::vec3 &N,
+                       float ao,
+                       const glm::vec3 &emissiveColor) const {
+    const float pointLightRangeInverse = 1.0f / 5.f;
     glm::vec3 ambientColor = glm::vec3(baseColor) * u->u_ambientColor * ao;
-    glm::vec3 diffuseColor = glm::vec3(0.f);
-    glm::vec3 specularColor = glm::vec3(0.f);
-    glm::vec3 emissiveColor = glm::vec3(0.f);
+    glm::vec3 diffuseColor(0.f);
+    glm::vec3 specularColor(0.f);
 
     if (u->u_enableLight) {
-      // diffuse
-      glm::vec3 lDir = v->v_lightDirection * pointLightRangeInverse;
+      glm::vec3 lDir = var.v_lightDirection * pointLightRangeInverse;
       float attenuation = glm::clamp(1.0f - dot(lDir, lDir), 0.0f, 1.0f);
 
-      glm::vec3 lightDirection = normalize(v->v_lightDirection);
+      glm::vec3 lightDirection = normalize(var.v_lightDirection);
       float diffuse = glm::max(dot(N, lightDirection), 0.0f);
       diffuseColor = u->u_pointLightColor * glm::vec3(baseColor) * diffuse * attenuation;
 
-      // specular
-      glm::vec3 cameraDirection = normalize(v->v_cameraDirection);
+      glm::vec3 cameraDirection = normalize(var.v_cameraDirection);
       glm::vec3 halfVector = normalize(lightDirection + cameraDirection);
       float specularAngle = glm::max(dot(N, halfVector), 0.0f);
       float spec = specularAngle;
@@ -257,18 +212,68 @@ class FS : public ShaderBlinnPhong {
       specularColor = u->u_kSpecular * glm::vec3(spec);
 
       if (u->u_enableShadow) {
-        // calculate shadow
-        float shadow = 1.0f - ShadowCalculation(v->v_shadowFragPos, N);
+        float shadow = 1.0f - ShadowCalculation(var, var.v_shadowFragPos, N);
         diffuseColor *= shadow;
         specularColor *= shadow;
       }
     }
 
-    if (def->EMISSIVE_MAP) {
-      emissiveColor = texture(u->u_emissiveMap, v->v_texCoord);
-    }
+    return glm::vec4(ambientColor + diffuseColor + specularColor + emissiveColor, baseColor.a);
+  }
 
-    gl->FragColor = glm::vec4(ambientColor + diffuseColor + specularColor + emissiveColor, baseColor.a);
+  void shaderMain() override {
+    glm::vec4 baseColor = def->ALBEDO_MAP ? texture(u->u_albedoMap, v->v_texCoord) : u->u_baseColor;
+    glm::vec4 normalSample = def->NORMAL_MAP ? texture(u->u_normalMap, v->v_texCoord) : glm::vec4(0.f);
+    glm::vec3 N = computeNormal(*v, normalSample);
+    float ao = def->AO_MAP ? texture(u->u_aoMap, v->v_texCoord).r : 1.f;
+    glm::vec3 emissiveColor = def->EMISSIVE_MAP ? glm::vec3(texture(u->u_emissiveMap, v->v_texCoord)) : glm::vec3(0.f);
+    gl->FragColor = shadePixel(*v, baseColor, N, ao, emissiveColor);
+  }
+
+  void shaderMainQuad(void *const varyings[4],
+                      const glm::vec4 fragCoords[4],
+                      bool frontFacing,
+                      uint8_t activeMask,
+                      glm::vec4 outColors[4],
+                      bool outDiscard[4]) override {
+    const auto *v0 = static_cast<const ShaderVaryings *>(varyings[0]);
+    const auto *v1 = static_cast<const ShaderVaryings *>(varyings[1]);
+    const auto *v2 = static_cast<const ShaderVaryings *>(varyings[2]);
+    const auto *v3 = static_cast<const ShaderVaryings *>(varyings[3]);
+    const ShaderVaryings *vars[4] = {v0, v1, v2, v3};
+
+    SimdF4 u4 = SimdF4::set(v0->v_texCoord.x, v1->v_texCoord.x, v2->v_texCoord.x, v3->v_texCoord.x);
+    SimdF4 v4 = SimdF4::set(v0->v_texCoord.y, v1->v_texCoord.y, v2->v_texCoord.y, v3->v_texCoord.y);
+
+    QuadSample2DPlan plan;
+    auto sampleMapQuad = [&](Sampler2DSoft<RGBA> *sampler, glm::vec4 out[4]) {
+      if (!sampler->planMatches(plan)) {
+        float lod = sampler->useMipmaps()
+                        ? BaseSampler<RGBA>::computeLod2D(v0->v_texCoord, v1->v_texCoord, v2->v_texCoord,
+                                                          sampler->width(), sampler->height())
+                        : 0.f;
+        sampler->prepareQuadPlan(plan, u4, v4, lod);
+      }
+      sampler->sampleQuadWithPlan(plan, activeMask, out);
+    };
+
+    glm::vec4 baseColor[4], normalSample[4], aoSample[4], emissiveSample[4];
+    if (def->ALBEDO_MAP) {
+      sampleMapQuad(u->u_albedoMap, baseColor);
+    } else {
+      for (int i = 0; i < 4; i++) baseColor[i] = u->u_baseColor;
+    }
+    if (def->NORMAL_MAP) sampleMapQuad(u->u_normalMap, normalSample);
+    if (def->AO_MAP) sampleMapQuad(u->u_aoMap, aoSample);
+    if (def->EMISSIVE_MAP) sampleMapQuad(u->u_emissiveMap, emissiveSample);
+
+    for (int i = 0; i < 4; i++) {
+      if (!(activeMask & (1u << i))) continue;
+      glm::vec3 N = computeNormal(*vars[i], def->NORMAL_MAP ? normalSample[i] : glm::vec4(0.f));
+      float ao = def->AO_MAP ? aoSample[i].r : 1.f;
+      glm::vec3 emissive = def->EMISSIVE_MAP ? glm::vec3(emissiveSample[i]) : glm::vec3(0.f);
+      outColors[i] = shadePixel(*vars[i], baseColor[i], N, ao, emissive);
+    }
   }
 };
 

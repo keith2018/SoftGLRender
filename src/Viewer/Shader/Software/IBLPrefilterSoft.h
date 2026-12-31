@@ -76,95 +76,94 @@ class FS : public ShaderIBLPrefilter {
  public:
   CREATE_SHADER_CLONE(FS)
 
-  static float DistributionGGX(glm::vec3 N, glm::vec3 H, float roughness) {
-    float a = roughness * roughness;
-    float a2 = a * a;
-    float NdotH = glm::max(dot(N, H), 0.0f);
-    float NdotH2 = NdotH * NdotH;
-
-    float nom = a2;
-    float denom = (NdotH2 * (a2 - 1.0f) + 1.0f);
-    denom = PI * denom * denom;
-
-    return nom / denom;
-  }
-  // ----------------------------------------------------------------------------
   // http://holger.dammertz.org/stuff/notes_HammersleyOnHemisphere.html
-  // efficient VanDerCorpus calculation.
   static float RadicalInverse_VdC(uint32_t bits) {
     bits = (bits << 16u) | (bits >> 16u);
     bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
     bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
     bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
     bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
-    return float((bits) * 2.3283064365386963e-10); // / 0x100000000
+    return float((bits) * 2.3283064365386963e-10);
   }
-  // ----------------------------------------------------------------------------
+
   static glm::vec2 Hammersley(uint32_t i, uint32_t N) {
     return {float(i) / float(N), RadicalInverse_VdC(i)};
-  }
-  // ----------------------------------------------------------------------------
-  static glm::vec3 ImportanceSampleGGX(glm::vec2 Xi, glm::vec3 N, float roughness) {
-    float a = roughness * roughness;
-
-    float phi = 2.0f * PI * Xi.x;
-    float cosTheta = glm::sqrt((1.0f - Xi.y) / (1.0f + (a * a - 1.0f) * Xi.y));
-    float sinTheta = glm::sqrt(1.0f - cosTheta * cosTheta);
-
-    // from spherical coordinates to cartesian coordinates - halfway vector
-    glm::vec3 H;
-    H.x = glm::cos(phi) * sinTheta;
-    H.y = glm::sin(phi) * sinTheta;
-    H.z = cosTheta;
-
-    // from tangent-space H vector to world-space sample vector
-    glm::vec3 up = abs(N.z) < 0.999 ? glm::vec3(0.0, 0.0, 1.0) : glm::vec3(1.0, 0.0, 0.0);
-    glm::vec3 tangent = glm::normalize(glm::cross(up, N));
-    glm::vec3 bitangent = glm::cross(N, tangent);
-
-    glm::vec3 sampleVec = tangent * H.x + bitangent * H.y + N * H.z;
-    return glm::normalize(sampleVec);
   }
 
   void shaderMain() override {
     glm::vec3 N = normalize(v->v_worldPos);
-
-    // make the simplyfying assumption that V equals R equals the normal
     glm::vec3 R = N;
     glm::vec3 V = R;
 
     const uint32_t SAMPLE_COUNT = 1024u;
-    glm::vec3 prefilteredColor = glm::vec3(0.0f);
+    const float roughness = u->u_roughness;
+    const float a = roughness * roughness;
+    const float a2 = a * a;
+    const float resolution = u->u_srcResolution;
+    const float saTexel = 4.0f * PI / (6.0f * resolution * resolution);
+
+    // Precompute tangent basis once per fragment instead of per sample.
+    glm::vec3 up = std::fabs(N.z) < 0.999f ? glm::vec3(0.0f, 0.0f, 1.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+    glm::vec3 tangent = glm::normalize(glm::cross(up, N));
+    glm::vec3 bitangent = glm::cross(N, tangent);
+
+    glm::vec3 prefilteredColor(0.0f);
     float totalWeight = 0.0f;
 
+    glm::vec3 batchDirs[4];
+    float batchLods[4];
+    float batchWeights[4];
+    int batchCnt = 0;
+
+    auto flushBatch = [&]() {
+      if (batchCnt == 0) return;
+      for (int k = batchCnt; k < 4; k++) {
+        batchDirs[k] = batchDirs[0];
+        batchLods[k] = batchLods[0];
+      }
+      glm::vec4 samples[4];
+      uint8_t mask = (uint8_t) ((1u << batchCnt) - 1u);
+      u->u_cubeMap->textureCubeLod4Float4(batchDirs, batchLods, mask, samples);
+      for (int k = 0; k < batchCnt; k++) {
+        prefilteredColor += glm::vec3(samples[k]) * batchWeights[k];
+        totalWeight += batchWeights[k];
+      }
+      batchCnt = 0;
+    };
+
     for (uint32_t i = 0u; i < SAMPLE_COUNT; ++i) {
-      // generates a sample vector that's biased towards the preferred alignment direction (importance sampling).
       glm::vec2 Xi = Hammersley(i, SAMPLE_COUNT);
-      glm::vec3 H = ImportanceSampleGGX(Xi, N, u->u_roughness);
-      glm::vec3 L = glm::normalize(2.0f * dot(V, H) * H - V);
+      float phi = 2.0f * PI * Xi.x;
+      float cosTheta = std::sqrt((1.0f - Xi.y) / (1.0f + (a2 - 1.0f) * Xi.y));
+      float sinTheta = std::sqrt(std::max(0.0f, 1.0f - cosTheta * cosTheta));
+      glm::vec3 H = glm::normalize(tangent * (std::cos(phi) * sinTheta) +
+                                   bitangent * (std::sin(phi) * sinTheta) +
+                                   N * cosTheta);
+      float VdotH = glm::dot(V, H);
+      glm::vec3 L = glm::normalize(2.0f * VdotH * H - V);
 
       float NdotL = glm::max(glm::dot(N, L), 0.0f);
       if (NdotL > 0.0f) {
-        // sample from the environment's mip level based on roughness/pdf
-        float D = DistributionGGX(N, H, u->u_roughness);
-        float NdotH = glm::max(dot(N, H), 0.0f);
-        float HdotV = glm::max(dot(H, V), 0.0f);
+        float NdotH = glm::max(glm::dot(N, H), 0.0f);
+        float HdotV = glm::max(VdotH, 0.0f);
+        float denom = (NdotH * NdotH * (a2 - 1.0f) + 1.0f);
+        float D = a2 / (PI * denom * denom);
         float pdf = D * NdotH / (4.0f * HdotV) + 0.0001f;
-
-        float resolution = u->u_srcResolution; // resolution of source cubemap (per face)
-        float saTexel = 4.0f * PI / (6.0f * resolution * resolution);
         float saSample = 1.0f / (float(SAMPLE_COUNT) * pdf + 0.0001f);
+        float mipLevel = roughness == 0.0f ? 0.0f : 0.5f * std::log2(saSample / saTexel);
 
-        float mipLevel = u->u_roughness == 0.0f ? 0.0f : 0.5f * glm::log2(saSample / saTexel);
-
-        prefilteredColor += glm::vec3(textureLod(u->u_cubeMap, L, mipLevel)) * NdotL;
-        totalWeight += NdotL;
+        batchDirs[batchCnt] = L;
+        batchLods[batchCnt] = mipLevel;
+        batchWeights[batchCnt] = NdotL;
+        if (++batchCnt == 4) {
+          flushBatch();
+        }
       }
     }
+    flushBatch();
 
     prefilteredColor = prefilteredColor / totalWeight;
-
-    gl->FragColor = glm::vec4(prefilteredColor, 1.0);
+    gl->FragColor = glm::vec4(prefilteredColor, 1.0f);
   }
 };
 

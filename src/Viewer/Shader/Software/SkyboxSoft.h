@@ -87,12 +87,39 @@ class FS : public ShaderSkybox {
     return uv;
   }
 
+  bool supportsQuadShading() const override { return true; }
+
   void shaderMain() override {
     if (def->EQUIRECTANGULAR_MAP) {
       glm::vec2 uv = SampleSphericalMap(normalize(v->v_worldPos));
       gl->FragColor = texture(u->u_equirectangularMap, uv);
     } else {
       gl->FragColor = texture(u->u_cubeMap, v->v_worldPos);
+    }
+  }
+
+  void shaderMainQuad(void *const varyings[4],
+                      const glm::vec4 fragCoords[4],
+                      bool frontFacing,
+                      uint8_t activeMask,
+                      glm::vec4 outColors[4],
+                      bool outDiscard[4]) override {
+    const auto *v0 = static_cast<const ShaderVaryings *>(varyings[0]);
+    const auto *v1 = static_cast<const ShaderVaryings *>(varyings[1]);
+    const auto *v2 = static_cast<const ShaderVaryings *>(varyings[2]);
+    const auto *v3 = static_cast<const ShaderVaryings *>(varyings[3]);
+
+    if (def->EQUIRECTANGULAR_MAP) {
+      glm::vec2 uv0 = SampleSphericalMap(glm::normalize(v0->v_worldPos));
+      glm::vec2 uv1 = SampleSphericalMap(glm::normalize(v1->v_worldPos));
+      glm::vec2 uv2 = SampleSphericalMap(glm::normalize(v2->v_worldPos));
+      glm::vec2 uv3 = SampleSphericalMap(glm::normalize(v3->v_worldPos));
+      SimdF4 u4 = SimdF4::set(uv0.x, uv1.x, uv2.x, uv3.x);
+      SimdF4 v4 = SimdF4::set(uv0.y, uv1.y, uv2.y, uv3.y);
+      u->u_equirectangularMap->texture2DQuadFloat4(u4, v4, 0.f, activeMask, outColors);
+    } else {
+      glm::vec3 dirs[4] = {v0->v_worldPos, v1->v_worldPos, v2->v_worldPos, v3->v_worldPos};
+      u->u_cubeMap->textureCube4Float4(dirs, activeMask, outColors);
     }
   }
 };

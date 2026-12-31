@@ -72,31 +72,63 @@ class FS : public ShaderIBLIrradiance {
   CREATE_SHADER_CLONE(FS)
 
   void shaderMain() override {
+    static const struct TrigTable {
+      std::vector<float> cosPhi, sinPhi;
+      std::vector<float> cosTheta, sinTheta, weightTheta;
+      TrigTable() {
+        const float delta = 0.025f;
+        for (float phi = 0.0f; phi < 2.0f * PI; phi += delta) {
+          cosPhi.push_back(std::cos(phi));
+          sinPhi.push_back(std::sin(phi));
+        }
+        for (float theta = 0.0f; theta < 0.5f * PI; theta += delta) {
+          float c = std::cos(theta);
+          float s = std::sin(theta);
+          cosTheta.push_back(c);
+          sinTheta.push_back(s);
+          weightTheta.push_back(c * s);
+        }
+      }
+    } tbl;
+
     glm::vec3 N = normalize(v->v_worldPos);
-
-    glm::vec3 irradiance = glm::vec3(0.0f);
-
-    // tangent space calculation from origin point
-    glm::vec3 up = glm::vec3(0.0f, 1.0f, 0.0f);
+    glm::vec3 up(0.0f, 1.0f, 0.0f);
     glm::vec3 right = glm::normalize(glm::cross(up, N));
     up = glm::normalize(glm::cross(N, right));
 
-    float sampleDelta = 0.025f;
-    float nrSamples = 0.0f;
-    for (float phi = 0.0f; phi < 2.0f * PI; phi += sampleDelta) {
-      for (float theta = 0.0f; theta < 0.5f * PI; theta += sampleDelta) {
-        // spherical to cartesian (in tangent space)
-        glm::vec3 tangentSample = glm::vec3(glm::sin(theta) * glm::cos(phi),
-                                            glm::sin(theta) * glm::sin(phi), glm::cos(theta));
-        // tangent space to world
-        glm::vec3 sampleVec = tangentSample.x * right + tangentSample.y * up + tangentSample.z * N;
+    glm::vec3 irradiance(0.0f);
+    const size_t nPhi = tbl.cosPhi.size();
+    const size_t nTheta = tbl.cosTheta.size();
 
-        irradiance += glm::vec3(texture(u->u_cubeMap, sampleVec)) * glm::cos(theta) * glm::sin(theta);
-        nrSamples++;
+    glm::vec3 batchDirs[4];
+    float batchWeights[4];
+    int batchCnt = 0;
+
+    auto flushBatch = [&]() {
+      if (batchCnt == 0) return;
+      for (int k = batchCnt; k < 4; k++) batchDirs[k] = batchDirs[0];
+      glm::vec4 samples[4];
+      uint8_t mask = (uint8_t) ((1u << batchCnt) - 1u);
+      u->u_cubeMap->textureCube4Float4(batchDirs, mask, samples);
+      for (int k = 0; k < batchCnt; k++) {
+        irradiance += glm::vec3(samples[k]) * batchWeights[k];
+      }
+      batchCnt = 0;
+    };
+
+    for (size_t pi = 0; pi < nPhi; pi++) {
+      glm::vec3 phiDir = tbl.cosPhi[pi] * right + tbl.sinPhi[pi] * up;
+      for (size_t ti = 0; ti < nTheta; ti++) {
+        batchDirs[batchCnt] = tbl.sinTheta[ti] * phiDir + tbl.cosTheta[ti] * N;
+        batchWeights[batchCnt] = tbl.weightTheta[ti];
+        if (++batchCnt == 4) {
+          flushBatch();
+        }
       }
     }
-    irradiance = PI * irradiance * (1.0f / float(nrSamples));
+    flushBatch();
 
+    irradiance = PI * irradiance * (1.0f / (float) (nPhi * nTheta));
     gl->FragColor = glm::vec4(irradiance, 1.0f);
   }
 };
