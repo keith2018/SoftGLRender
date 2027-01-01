@@ -201,6 +201,69 @@ void DescriptorAllocator::destroy(VkDevice device) {
 // VKContext
 // ---------------------------------------------------------------------------
 
+bool VKContext::isRuntimeAvailable() {
+  static int cached = -1;
+  if (cached >= 0) {
+    return cached == 1;
+  }
+
+  uint32_t extensionCount = 0;
+  if (vkEnumerateInstanceExtensionProperties(nullptr, &extensionCount, nullptr) != VK_SUCCESS) {
+    cached = 0;
+    return false;
+  }
+
+  std::vector<VkExtensionProperties> props(extensionCount);
+  if (extensionCount > 0 &&
+      vkEnumerateInstanceExtensionProperties(nullptr, &extensionCount, props.data()) != VK_SUCCESS) {
+    cached = 0;
+    return false;
+  }
+
+  std::vector<const char *> extensions;
+#ifdef PLATFORM_OSX
+  bool hasPortability = false;
+  for (const auto &ext : props) {
+    if (strcmp(ext.extensionName, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) == 0) {
+      hasPortability = true;
+      break;
+    }
+  }
+  if (hasPortability) {
+    extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+  }
+#endif
+
+  VkApplicationInfo appInfo{};
+  appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+  appInfo.pApplicationName = "SoftGLRender";
+  appInfo.apiVersion = VK_API_VERSION_1_0;
+
+  VkInstanceCreateInfo createInfo{};
+  createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+  createInfo.pApplicationInfo = &appInfo;
+#ifdef PLATFORM_OSX
+  if (hasPortability) {
+    createInfo.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+  }
+#endif
+  createInfo.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
+  createInfo.ppEnabledExtensionNames = extensions.empty() ? nullptr : extensions.data();
+
+  VkInstance instance = VK_NULL_HANDLE;
+  if (vkCreateInstance(&createInfo, nullptr, &instance) != VK_SUCCESS) {
+    cached = 0;
+    return false;
+  }
+
+  uint32_t deviceCount = 0;
+  VkResult ret = vkEnumeratePhysicalDevices(instance, &deviceCount, nullptr);
+  vkDestroyInstance(instance, nullptr);
+
+  cached = (ret == VK_SUCCESS && deviceCount > 0) ? 1 : 0;
+  return cached == 1;
+}
+
 bool VKContext::create(bool debugOutput) {
   FUNCTION_TIMED("VKContext::create");
 #define EXEC_VULKAN_STEP(step)                  \

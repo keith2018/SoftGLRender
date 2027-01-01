@@ -25,6 +25,10 @@ struct VertexAttributeDesc {
   size_t stride = 0;
   size_t offset = 0;
 
+  VertexAttributeDesc() = default;
+  VertexAttributeDesc(size_t sizeIn, size_t strideIn, size_t offsetIn)
+      : size(sizeIn), stride(strideIn), offset(offsetIn) {}
+
   bool operator==(const VertexAttributeDesc &rhs) const {
     return size == rhs.size && stride == rhs.stride && offset == rhs.offset;
   }

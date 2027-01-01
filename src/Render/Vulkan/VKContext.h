@@ -118,6 +118,8 @@ struct FrameContext {
 
 class VKContext {
  public:
+  static bool isRuntimeAvailable();
+
   bool create(bool debugOutput = false);
   void destroy();
 

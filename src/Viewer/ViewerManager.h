@@ -54,7 +54,19 @@ class ViewerManager {
     setupConfigPanelActions();
 
     // init config
-    return configPanel_->init(window, width, height);
+    if (!configPanel_->init(window, width, height)) {
+      return false;
+    }
+
+    const bool vulkanAvailable = RendererVulkan::isAvailable();
+    configPanel_->setVulkanAvailable(vulkanAvailable);
+    if (!vulkanAvailable) {
+      LOGW("Vulkan renderer unavailable, disable Vulkan backend switch");
+      if (config_->rendererType == Renderer_Vulkan) {
+        config_->rendererType = Renderer_SOFT;
+      }
+    }
+    return true;
   }
 
   void setupConfigPanelActions() {
@@ -194,9 +206,7 @@ class ViewerManager {
     rendererType_ = RENDER_TYPE_NONE;
   }
 
-  void switchBackend(int targetType) {
-    destroyActiveViewer();
-
+  bool tryCreateViewer(int targetType) {
     std::unique_ptr<Viewer> nextViewer;
     switch (targetType) {
       case Renderer_SOFT:
@@ -210,16 +220,38 @@ class ViewerManager {
         break;
       default:
         LOGE("ViewerManager: unsupported renderer type %d", targetType);
-        return;
+        return false;
     }
 
     if (!nextViewer->create(width_, height_, outTexId_)) {
-      LOGE("ViewerManager: failed to create viewer for renderer type %d", targetType);
-      return;
+      return false;
     }
 
     viewer_ = std::move(nextViewer);
     rendererType_ = targetType;
+    return true;
+  }
+
+  void switchBackend(int targetType) {
+    destroyActiveViewer();
+
+    if (targetType == Renderer_Vulkan && !RendererVulkan::isAvailable()) {
+      LOGW("ViewerManager: Vulkan backend unavailable, fallback to Software");
+      targetType = Renderer_SOFT;
+      config_->rendererType = Renderer_SOFT;
+    }
+
+    if (tryCreateViewer(targetType)) {
+      return;
+    }
+
+    LOGE("ViewerManager: failed to create viewer for renderer type %d", targetType);
+    if (targetType != Renderer_SOFT) {
+      config_->rendererType = Renderer_SOFT;
+      if (!tryCreateViewer(Renderer_SOFT)) {
+        LOGE("ViewerManager: failed to fallback to Software renderer");
+      }
+    }
   }
 
  private:

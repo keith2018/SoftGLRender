@@ -21,6 +21,7 @@ class RendererVulkan : public Renderer {
  public:
   RendererType type() const override { return Renderer_Vulkan; }
   const RendererCaps &caps() const override { return caps_; }
+  static bool isAvailable();
   bool create() override;
   void destroy() override;
 

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include "Base/Buffer.h"
 #include "Base/GLMInc.h"
@@ -97,6 +98,18 @@ struct TextureDesc {
   bool useMipmaps = false;
   bool multiSample = false;
   std::string tag;
+
+  TextureDesc() = default;
+  TextureDesc(int widthIn, int heightIn, TextureType typeIn, TextureFormat formatIn,
+              uint32_t usageIn, bool useMipmapsIn, bool multiSampleIn, std::string tagIn)
+      : width(widthIn),
+        height(heightIn),
+        type(typeIn),
+        format(formatIn),
+        usage(usageIn),
+        useMipmaps(useMipmapsIn),
+        multiSample(multiSampleIn),
+        tag(std::move(tagIn)) {}
 };
 
 class Texture : public TextureDesc {

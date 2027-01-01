@@ -121,7 +121,7 @@ class Renderer {
 To build the project, you need:
 
 - CMake 3.10 or higher
-- C++11 compiler for the core application (`C++17` when building the GoogleTest suite with `-DSOFTGL_BUILD_TESTS=ON`)
+- C++11 or newer compiler for the core application and the GoogleTest suite
 
 To use the Vulkan renderer, install the Vulkan SDK:
 
@@ -188,7 +188,6 @@ cd bin
 ## Directory Structure
 
 - `assets`: GLTF/OBJ models and skybox textures (`assets.json` indexes all models and skyboxes)
-- `docs`: Architecture and refactoring design documentation
 - `src`: Main source code directory
     - `Base`: Core utilities (Buffer layouts, Geometry, Hash, ImageUtils, SIMD, ThreadPool, UUID)
     - `Render`: Unified RHI abstraction (`Renderer`, `Framebuffer`, `Texture`, `Vertex`, `Uniform`, `ShaderProgram`)

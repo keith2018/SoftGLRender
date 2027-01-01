@@ -1,5 +1,5 @@
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# GoogleTest 1.12.1 is the last release that supports C++11.
+# Tests inherit the project C++ standard (C++11 or newer).
 
 # GoogleTest submodule
 set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)

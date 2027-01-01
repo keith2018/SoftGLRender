@@ -13,6 +13,10 @@
 
 namespace SoftGL {
 
+bool RendererVulkan::isAvailable() {
+  return VKContext::isRuntimeAvailable();
+}
+
 bool RendererVulkan::create() {
 #ifdef DEBUG
   bool debugOutput = true;

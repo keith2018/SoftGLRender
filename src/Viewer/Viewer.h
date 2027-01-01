@@ -102,6 +102,10 @@ class Viewer {
     int materialId = -1;
     ShadingModel shading = Shading_Unknown;
 
+    MaterialCacheKey() = default;
+    MaterialCacheKey(int materialIdIn, ShadingModel shadingIn)
+        : materialId(materialIdIn), shading(shadingIn) {}
+
     bool operator==(const MaterialCacheKey &rhs) const {
       return materialId == rhs.materialId && shading == rhs.shading;
     }
@@ -119,6 +123,10 @@ class Viewer {
   struct ShaderProgramCacheKey {
     ShadingModel shading = Shading_Unknown;
     std::set<std::string> defines;
+
+    ShaderProgramCacheKey() = default;
+    ShaderProgramCacheKey(ShadingModel shadingIn, const std::set<std::string> &definesIn)
+        : shading(shadingIn), defines(definesIn) {}
 
     bool operator==(const ShaderProgramCacheKey &rhs) const {
       return shading == rhs.shading && defines == rhs.defines;
@@ -138,6 +146,9 @@ class Viewer {
 
   struct PipelineStatesCacheKey {
     RenderStates rs;
+
+    PipelineStatesCacheKey() = default;
+    explicit PipelineStatesCacheKey(const RenderStates &rsIn) : rs(rsIn) {}
 
     bool operator==(const PipelineStatesCacheKey &rhs) const {
       const auto &a = rs;
