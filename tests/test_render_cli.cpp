@@ -628,7 +628,7 @@ RenderResult executeRender(const RenderParams &p,
   // Sync point light vertex and color with config
   DemoScene &scene = loader.getScene();
   scene.pointLight.vertexes[0].a_position = config.pointLightPosition;
-  scene.pointLight.UpdateVertexes();
+  scene.pointLight.markVertexesDirty();
   scene.pointLight.material->baseColor = glm::vec4(config.pointLightColor, 1.f);
   config.triangleCount_ = loader.getModelPrimitiveCnt();
   res.triangleCount = config.triangleCount_;
@@ -690,10 +690,8 @@ RenderResult executeRender(const RenderParams &p,
     }
   }
 
-  // Clean up scene GPU resources before destroying viewer/renderer
+  // Destroy viewer/renderer cleanly (scene assets are pure CPU and independent of backend)
   viewer->waitRenderIdle();
-  loader.resetAllModelStates();
-  scene.resetStates();
   viewer->destroy();
 
   // Compute statistics
