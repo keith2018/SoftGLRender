@@ -24,6 +24,7 @@ std::string SpvCache::getCacheFilePath(const std::string &hashKey) {
 }
 
 void SpvCache::writeToFile(const std::string &hashKey, const ShaderCompilerResult &compileRet) {
+  FileUtils::createDirectories(SHADER_SPV_CACHE_DIR);
   auto cachePathBase = getCacheFilePath(hashKey);
   std::string jsonFilePath = cachePathBase + ".json";
 

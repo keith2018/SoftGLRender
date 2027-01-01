@@ -6,17 +6,18 @@
 
 #pragma once
 
-#include <unordered_map>
 #include "Base/FileUtils.h"
-#include "Render/ShaderProgram.h"
 #include "GLSLUtils.h"
+#include "Render/ShaderProgram.h"
 
 namespace SoftGL {
 
 class ShaderProgramOpenGL : public ShaderProgram {
  public:
+  ~ShaderProgramOpenGL() override = default;
+
   int getId() const override {
-    return (int) programId_;
+    return static_cast<int>(programId_);
   }
 
   void addDefine(const std::string &def) override {
@@ -33,17 +34,21 @@ class ShaderProgramOpenGL : public ShaderProgram {
     return ret;
   }
 
-  inline void use() {
-    programGLSL_.use();
+  void bindResources(const ShaderResources &resources) override {
     uniformBlockBinding_ = 0;
     uniformSamplerBinding_ = 0;
+    ShaderProgram::bindResources(resources);
   }
 
-  inline int getUniformBlockBinding() {
+  inline void use() const {
+    programGLSL_.use();
+  }
+
+  inline int nextUniformBlockBinding() {
     return uniformBlockBinding_++;
   }
 
-  inline int getUniformSamplerBinding() {
+  inline int nextUniformSamplerBinding() {
     return uniformSamplerBinding_++;
   }
 

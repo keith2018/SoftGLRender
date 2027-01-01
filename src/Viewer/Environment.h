@@ -6,13 +6,16 @@
 
 #pragma once
 
-#include <utility>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
 
 #include "Camera.h"
 #include "Model.h"
-#include "Render/Texture.h"
-#include "Render/Renderer.h"
 #include "Render/Framebuffer.h"
+#include "Render/Renderer.h"
+#include "Render/Texture.h"
 
 namespace SoftGL {
 namespace View {
@@ -24,13 +27,16 @@ constexpr int kPrefilterMapSize = 128;
 struct CubeRenderContext {
   std::shared_ptr<FrameBuffer> fbo;
   Camera camera;
-  ModelMesh modelSkybox;
+  std::shared_ptr<VertexArrayObject> vao;
+  std::shared_ptr<ShaderProgram> shaderProgram;
+  std::shared_ptr<ShaderResources> shaderResources;
+  std::shared_ptr<PipelineStates> pipelineStates;
   std::shared_ptr<UniformBlock> uniformsBlockModel;
 };
 
 class IBLGenerator {
  public:
-  explicit IBLGenerator(const std::shared_ptr<Renderer> &renderer) : renderer_(renderer) {};
+  explicit IBLGenerator(const std::shared_ptr<Renderer> &renderer) : renderer_(renderer) {}
   inline void clearCaches() { contextCache_.clear(); }
 
   bool convertEquirectangular(const std::function<bool(ShaderProgram &program)> &shaderFunc,
@@ -57,7 +63,7 @@ class IBLGenerator {
   bool loadFromCache(std::shared_ptr<Texture> &tex);
   void storeToCache(std::shared_ptr<Texture> &tex);
 
-  static std::string getTextureHashKey(std::shared_ptr<Texture> &tex);
+  static std::string getTextureHashKey(const std::shared_ptr<Texture> &tex);
   static std::string getCacheFilePath(const std::string &hashKey);
 
  private:
@@ -65,5 +71,5 @@ class IBLGenerator {
   std::vector<std::shared_ptr<CubeRenderContext>> contextCache_;
 };
 
-}
-}
+}  // namespace View
+}  // namespace SoftGL

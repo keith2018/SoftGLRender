@@ -6,10 +6,10 @@
 
 #pragma once
 
+#include <cstring>
 #include <fstream>
-#include "Base/UUID.h"
 #include "Base/Buffer.h"
-#include "Base/ImageUtils.h"
+#include "Base/UUID.h"
 #include "Render/Texture.h"
 
 namespace SoftGL {
@@ -32,7 +32,7 @@ class ImageBufferSoft {
     } else if (samples == 4) {
       bufferMs4x = Buffer<glm::tvec4<T>>::makeDefault(w, h);
     } else {
-      LOGE("create color buffer failed: samplers not support");
+      LOGE("create color buffer failed: sample count %d not supported", samples);
     }
   }
 
@@ -57,11 +57,11 @@ class ImageBufferSoft {
 template<typename T>
 class TextureImageSoft {
  public:
-  inline int getWidth() {
+  inline int getWidth() const {
     return empty() ? 0 : levels[0]->width;
   }
 
-  inline int getHeight() {
+  inline int getHeight() const {
     return empty() ? 0 : levels[0]->height;
   }
 
@@ -70,6 +70,10 @@ class TextureImageSoft {
   }
 
   inline std::shared_ptr<ImageBufferSoft<T>> &getBuffer(uint32_t level = 0) {
+    return levels[level];
+  }
+
+  inline const std::shared_ptr<ImageBufferSoft<T>> &getBuffer(uint32_t level = 0) const {
     return levels[level];
   }
 
@@ -90,17 +94,9 @@ class TextureSoft : public Texture {
     usage = desc.usage;
     useMipmaps = desc.useMipmaps;
     multiSample = desc.multiSample;
+    tag = desc.tag;
 
-    switch (type) {
-      case TextureType_2D:
-        layerCount_ = 1;
-        break;
-      case TextureType_CUBE:
-        layerCount_ = 6;
-        break;
-      default:
-        break;
-    }
+    layerCount_ = (type == TextureType_CUBE) ? 6 : 1;
     images_.resize(layerCount_);
   }
 
@@ -108,7 +104,7 @@ class TextureSoft : public Texture {
     return uuid_.get();
   }
 
-  void setSamplerDesc(SamplerDesc &sampler) override {
+  void setSamplerDesc(const SamplerDesc &sampler) override {
     samplerDesc_ = sampler;
   }
 
@@ -117,8 +113,11 @@ class TextureSoft : public Texture {
       LOGE("setImageData not support: multi sample texture");
       return;
     }
-
-    if (width != buffers[0]->getWidth() || height != buffers[0]->getHeight()) {
+    if (buffers.size() < layerCount_ || !buffers[0]) {
+      LOGE("setImageData error: invalid buffer count");
+      return;
+    }
+    if (width != (int) buffers[0]->getWidth() || height != (int) buffers[0]->getHeight()) {
       LOGE("setImageData error: size not match");
       return;
     }
@@ -126,7 +125,7 @@ class TextureSoft : public Texture {
     const bool readOnlySampler =
         (usage & (TextureUsage_AttachmentColor | TextureUsage_AttachmentDepth | TextureUsage_RendererOutput)) == 0;
 
-    for (int i = 0; i < layerCount_; i++) {
+    for (uint32_t i = 0; i < layerCount_; i++) {
       images_[i].levels.resize(1);
       images_[i].levels[0] = std::make_shared<ImageBufferSoft<T>>(buffers[i]);
 
@@ -134,7 +133,7 @@ class TextureSoft : public Texture {
         images_[i].generateMipmap();
       }
 
-      // Swizzle large read-only mip levels (>= 256x256) into 4x4 tiles (64B/tile for RGBA8) for cache locality.
+      // Swizzle large read-only mip levels (>= 256x256) into 4x4 tiles for cache locality.
       if (readOnlySampler) {
         for (auto &lvl : images_[i].levels) {
           if (lvl && lvl->buffer && lvl->buffer->isLinear() &&
@@ -156,11 +155,58 @@ class TextureSoft : public Texture {
     }
   }
 
-  void dumpImage(const char *path, uint32_t layer, uint32_t level) override {
-    dumpImageSoft(path, images_[layer], level);
+  bool readPixels(uint32_t layer, uint32_t level, void *dst, size_t dstBytes) override {
+    if (!dst || layer >= layerCount_ || level >= images_[layer].levels.size()) {
+      return false;
+    }
+    auto &imgBuf = images_[layer].levels[level];
+    if (!imgBuf) {
+      return false;
+    }
+
+    size_t w = static_cast<size_t>(imgBuf->width);
+    size_t h = static_cast<size_t>(imgBuf->height);
+    size_t needed = w * h * sizeof(T);
+    if (dstBytes < needed) {
+      return false;
+    }
+
+    T *out = reinterpret_cast<T *>(dst);
+    // Prefer resolved single-sample buffer when available
+    if (imgBuf->buffer) {
+      if (imgBuf->buffer->isLinear() && imgBuf->buffer->getInnerWidth() == w) {
+        std::memcpy(out, imgBuf->buffer->getRawDataPtr(), needed);
+      } else {
+        for (size_t y = 0; y < h; y++) {
+          for (size_t x = 0; x < w; x++) {
+            T *p = imgBuf->buffer->get(x, y);
+            out[y * w + x] = p ? *p : T(0);
+          }
+        }
+      }
+      return true;
+    }
+
+    // Fallback: average 4x MSAA samples on readback (e.g. MSAA depth buffer)
+    if (imgBuf->multiSample && imgBuf->bufferMs4x) {
+      const float invCnt = 1.f / static_cast<float>(imgBuf->sampleCnt);
+      for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+          auto *ms = imgBuf->bufferMs4x->get(x, y);
+          if (!ms) {
+            out[y * w + x] = T(0);
+            continue;
+          }
+          out[y * w + x] = averageSamples(*ms, imgBuf->sampleCnt, invCnt);
+        }
+      }
+      return true;
+    }
+
+    return false;
   }
 
-  inline SamplerDesc &getSamplerDesc() {
+  inline const SamplerDesc &getSamplerDesc() const {
     return samplerDesc_;
   }
 
@@ -168,11 +214,11 @@ class TextureSoft : public Texture {
     return images_[layer];
   }
 
-  inline void getBorderColor(float &ret) {
+  inline void getBorderColor(float &ret) const {
     ret = glm::clamp(cvtBorderColor(samplerDesc_.borderColor).r, 0.f, 1.f);
   }
 
-  inline void getBorderColor(RGBA &ret) {
+  inline void getBorderColor(RGBA &ret) const {
     ret = glm::clamp(cvtBorderColor(samplerDesc_.borderColor) * 255.f, {0, 0, 0, 0}, {255, 255, 255, 255});
   }
 
@@ -183,10 +229,10 @@ class TextureSoft : public Texture {
       return false;
     }
 
-    for (int i = 0; i < layerCount_; i++) {
+    for (uint32_t i = 0; i < layerCount_; i++) {
       auto &layer = images_[i];
-      for (int level = 0; level < layer.levels.size(); level++) {
-        auto &img = layer.getBuffer(level);
+      for (size_t level = 0; level < layer.levels.size(); level++) {
+        auto &img = layer.getBuffer(static_cast<uint32_t>(level));
         if (multiSample) {
           file.read((char *) img->bufferMs4x->getRawDataPtr(), img->bufferMs4x->getRawDataBytesSize());
         } else {
@@ -197,11 +243,8 @@ class TextureSoft : public Texture {
 
     if (!file) {
       LOGE("failed to read file: %s", path);
-      file.close();
       return false;
     }
-
-    file.close();
     return true;
   }
 
@@ -212,10 +255,10 @@ class TextureSoft : public Texture {
       return;
     }
 
-    for (int i = 0; i < layerCount_; i++) {
+    for (uint32_t i = 0; i < layerCount_; i++) {
       auto &layer = images_[i];
-      for (int level = 0; level < layer.levels.size(); level++) {
-        auto &img = layer.getBuffer(level);
+      for (size_t level = 0; level < layer.levels.size(); level++) {
+        auto &img = layer.getBuffer(static_cast<uint32_t>(level));
         if (multiSample) {
           file.write((char *) img->bufferMs4x->getRawDataPtr(), img->bufferMs4x->getRawDataBytesSize());
         } else {
@@ -223,54 +266,27 @@ class TextureSoft : public Texture {
         }
       }
     }
-
-    file.close();
   }
 
  protected:
-  static inline glm::vec4 cvtBorderColor(BorderColor color) {
-    switch (color) {
-      case Border_BLACK:
-        return glm::vec4(0.f);
-      case Border_WHITE:
-        return glm::vec4(1.f);
-      default:
-        break;
+  static inline RGBA averageSamples(const glm::tvec4<RGBA> &ms, int cnt, float invCnt) {
+    glm::vec4 acc(0.f);
+    for (int s = 0; s < cnt; s++) {
+      acc += glm::vec4(ms[s]);
     }
-    return glm::vec4(0.f);
+    return RGBA(acc * invCnt);
   }
 
-  void dumpImageSoft(const char *path, TextureImageSoft<T> image, uint32_t level) {
-    if (multiSample) {
-      return;
+  static inline float averageSamples(const glm::tvec4<float> &ms, int cnt, float invCnt) {
+    float acc = 0.f;
+    for (int s = 0; s < cnt; s++) {
+      acc += (&ms.x)[s];
     }
+    return acc * invCnt;
+  }
 
-    auto &buf = image.getBuffer(level)->buffer;
-    auto levelWidth = (int32_t) getLevelWidth(level);
-    auto levelHeight = (int32_t) getLevelHeight(level);
-
-    std::vector<T> linearStorage;
-    void *pixels = buf->getRawDataPtr();
-    if (!buf->isLinear()) {
-      linearStorage.resize((size_t) levelWidth * levelHeight);
-      for (int32_t y = 0; y < levelHeight; y++) {
-        for (int32_t x = 0; x < levelWidth; x++) {
-          T *p = buf->get(x, y);
-          linearStorage[(size_t) y * levelWidth + x] = p ? *p : T(0);
-        }
-      }
-      pixels = linearStorage.data();
-    }
-
-    // convert float to rgba
-    if (format == TextureFormat_FLOAT32) {
-      auto *rgba_pixels = new uint8_t[levelWidth * levelHeight * 4];
-      ImageUtils::convertFloatImage(reinterpret_cast<RGBA *>(rgba_pixels), reinterpret_cast<float *>(pixels), levelWidth, levelHeight);
-      ImageUtils::writeImage(path, levelWidth, levelHeight, 4, rgba_pixels, levelWidth * 4, true);
-      delete[] rgba_pixels;
-    } else {
-      ImageUtils::writeImage(path, levelWidth, levelHeight, 4, pixels, levelWidth * 4, true);
-    }
+  static inline glm::vec4 cvtBorderColor(BorderColor color) {
+    return (color == Border_WHITE) ? glm::vec4(1.f) : glm::vec4(0.f);
   }
 
  protected:

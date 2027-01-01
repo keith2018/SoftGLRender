@@ -144,8 +144,10 @@ struct QuadSample2DPlan {
   size_t width = 0;
   size_t height = 0;
   size_t levelCount = 0;
-  WrapMode wrap = Wrap_CLAMP_TO_EDGE;
-  FilterMode filter = Filter_LINEAR;
+  WrapMode wrapS = Wrap_CLAMP_TO_EDGE;
+  WrapMode wrapT = Wrap_CLAMP_TO_EDGE;
+  FilterMode filterMin = Filter_LINEAR;
+  FilterMode filterMag = Filter_LINEAR;
   BufferLayout layoutHi = Layout_Linear;
   BufferLayout layoutLo = Layout_Linear;
   int levelHi = 0;
@@ -165,22 +167,26 @@ struct QuadSample2DPlan {
 template<typename T>
 class BaseSampler {
  public:
+  virtual ~BaseSampler() = default;
   virtual bool empty() = 0;
   inline size_t width() const { return width_; }
   inline size_t height() const { return height_; }
   inline bool useMipmapsEnabled() const { return useMipmaps; }
-  inline WrapMode wrapMode() const { return wrapMode_; }
-  inline FilterMode filterMode() const { return filterMode_; }
+  inline WrapMode wrapMode() const { return wrapS_; }
+  inline WrapMode wrapS() const { return wrapS_; }
+  inline WrapMode wrapT() const { return wrapT_; }
+  inline FilterMode filterMode() const { return filterMin_; }
+  inline FilterMode filterMag() const { return filterMag_; }
   inline T &borderColor() { return borderColor_; }
   inline const T &borderColor() const { return borderColor_; }
 
   T textureImpl(TextureImageSoft<T> *tex, glm::vec2 &uv, float lod = 0.f, glm::ivec2 offset = glm::ivec2(0));
-  static T sampleNearest(Buffer<T> *buffer, glm::vec2 &uv, WrapMode wrap, glm::ivec2 &offset, T border);
-  static T sampleBilinear(Buffer<T> *buffer, glm::vec2 &uv, WrapMode wrap, glm::ivec2 &offset, T border);
+  static T sampleNearest(Buffer<T> *buffer, glm::vec2 &uv, WrapMode wrapS, WrapMode wrapT, glm::ivec2 &offset, T border);
+  static T sampleBilinear(Buffer<T> *buffer, glm::vec2 &uv, WrapMode wrapS, WrapMode wrapT, glm::ivec2 &offset, T border);
 
-  static T pixelWithWrapMode(Buffer<T> *buffer, int x, int y, WrapMode wrap, T border);
+  static T pixelWithWrapMode(Buffer<T> *buffer, int x, int y, WrapMode wrapS, WrapMode wrapT, T border);
   static void sampleBufferBilinear(Buffer<T> *buffer_out, Buffer<T> *buffer_in, T border);
-  static T samplePixelBilinear(Buffer<T> *buffer, glm::vec2 uv, WrapMode wrap, T border);
+  static T samplePixelBilinear(Buffer<T> *buffer, glm::vec2 uv, WrapMode wrapS, WrapMode wrapT, T border);
 
   static inline float computeLod2D(const glm::vec2 &uv0, const glm::vec2 &uv1, const glm::vec2 &uv2,
                                    size_t w, size_t h) {
@@ -191,19 +197,27 @@ class BaseSampler {
     return d > 1.0f ? 0.5f * std::log2(d) : 0.0f;
   }
 
-  inline void setWrapMode(int wrap_mode) { wrapMode_ = (WrapMode) wrap_mode; }
-  inline void setFilterMode(int filter_mode) { filterMode_ = (FilterMode) filter_mode; }
+  inline void setWrapMode(WrapMode wrapS, WrapMode wrapT) {
+    wrapS_ = wrapS;
+    wrapT_ = wrapT;
+  }
+  inline void setFilterMode(FilterMode filterMin, FilterMode filterMag) {
+    filterMin_ = filterMin;
+    filterMag_ = filterMag;
+  }
 
   static void generateMipmaps(TextureImageSoft<T> *tex, bool sample);
 
  protected:
-  T borderColor_;
+  T borderColor_{};
   size_t width_ = 0;
   size_t height_ = 0;
 
   bool useMipmaps = false;
-  WrapMode wrapMode_ = Wrap_CLAMP_TO_EDGE;
-  FilterMode filterMode_ = Filter_LINEAR;
+  WrapMode wrapS_ = Wrap_CLAMP_TO_EDGE;
+  WrapMode wrapT_ = Wrap_CLAMP_TO_EDGE;
+  FilterMode filterMin_ = Filter_LINEAR;
+  FilterMode filterMag_ = Filter_LINEAR;
 };
 
 // ---------------------------------------------------------------------------
@@ -211,7 +225,7 @@ class BaseSampler {
 // ---------------------------------------------------------------------------
 
 static inline glm::vec4 sampleNearestRGBA8Float4(const Buffer<RGBA> *buffer, glm::vec2 uv,
-                                                 WrapMode wrap, glm::ivec2 offset, RGBA border) {
+                                                 WrapMode wrapS, WrapMode wrapT, glm::ivec2 offset, RGBA border) {
   int w = (int) buffer->getWidth();
   int h = (int) buffer->getHeight();
   int x = (int) std::floor(uv.x * (float) w) + offset.x;
@@ -219,8 +233,8 @@ static inline glm::vec4 sampleNearestRGBA8Float4(const Buffer<RGBA> *buffer, glm
 
   bool inBounds = true;
   if (x < 0 || x >= w || y < 0 || y >= h) {
-    x = wrapCoordScalar(x, w, wrap, inBounds);
-    y = wrapCoordScalar(y, h, wrap, inBounds);
+    x = wrapCoordScalar(x, w, wrapS, inBounds);
+    y = wrapCoordScalar(y, h, wrapT, inBounds);
     if (!inBounds) {
       return simdRgba8ToVec4(border);
     }
@@ -230,7 +244,7 @@ static inline glm::vec4 sampleNearestRGBA8Float4(const Buffer<RGBA> *buffer, glm
 }
 
 static inline glm::vec4 sampleBilinearRGBA8Float4(const Buffer<RGBA> *buffer, glm::vec2 uv,
-                                                  WrapMode wrap, glm::ivec2 offset, RGBA border) {
+                                                  WrapMode wrapS, WrapMode wrapT, glm::ivec2 offset, RGBA border) {
   int w = (int) buffer->getWidth();
   int h = (int) buffer->getHeight();
   float fx = uv.x * (float) w + (float) offset.x - 0.5f;
@@ -262,7 +276,8 @@ static inline glm::vec4 sampleBilinearRGBA8Float4(const Buffer<RGBA> *buffer, gl
     }
   }
 
-  if (wrap == Wrap_REPEAT && w > 0 && h > 0 && (w & (w - 1)) == 0 && (h & (h - 1)) == 0) {
+  if (wrapS == Wrap_REPEAT && wrapT == Wrap_REPEAT &&
+      w > 0 && h > 0 && (w & (w - 1)) == 0 && (h & (h - 1)) == 0) {
     int x0 = x & (w - 1);
     int x1 = (x + 1) & (w - 1);
     int y0 = y & (h - 1);
@@ -286,8 +301,8 @@ static inline glm::vec4 sampleBilinearRGBA8Float4(const Buffer<RGBA> *buffer, gl
 
   auto fetch = [&](int px, int py) -> RGBA {
     bool ok = true;
-    int wx = wrapCoordScalar(px, w, wrap, ok);
-    int wy = wrapCoordScalar(py, h, wrap, ok);
+    int wx = wrapCoordScalar(px, w, wrapS, ok);
+    int wy = wrapCoordScalar(py, h, wrapT, ok);
     return ok ? data[texelIndexFast(buffer, wx, wy)] : border;
   };
   return simdBilinearRGBA8(fetch(x, y), fetch(x + 1, y), fetch(x, y + 1), fetch(x + 1, y + 1), ux, uy);
@@ -295,38 +310,44 @@ static inline glm::vec4 sampleBilinearRGBA8Float4(const Buffer<RGBA> *buffer, gl
 
 static inline glm::vec4 sampleTextureRGBA8Float4(TextureImageSoft<RGBA> *tex, glm::vec2 uv,
                                                  float lod, glm::ivec2 offset,
-                                                 FilterMode filterMode, WrapMode wrapMode, RGBA border) {
+                                                 FilterMode filterMin, FilterMode filterMag,
+                                                 WrapMode wrapS, WrapMode wrapT, RGBA border) {
   if (tex == nullptr || tex->empty()) {
     return glm::vec4(0.f);
   }
-  if (filterMode == Filter_NEAREST) {
-    return sampleNearestRGBA8Float4(tex->levels[0]->buffer.get(), uv, wrapMode, offset, border);
+  if (lod <= 0.f) {
+    return (filterMag == Filter_NEAREST)
+               ? sampleNearestRGBA8Float4(tex->levels[0]->buffer.get(), uv, wrapS, wrapT, offset, border)
+               : sampleBilinearRGBA8Float4(tex->levels[0]->buffer.get(), uv, wrapS, wrapT, offset, border);
   }
-  if (filterMode == Filter_LINEAR) {
-    return sampleBilinearRGBA8Float4(tex->levels[0]->buffer.get(), uv, wrapMode, offset, border);
+  if (filterMin == Filter_NEAREST) {
+    return sampleNearestRGBA8Float4(tex->levels[0]->buffer.get(), uv, wrapS, wrapT, offset, border);
+  }
+  if (filterMin == Filter_LINEAR) {
+    return sampleBilinearRGBA8Float4(tex->levels[0]->buffer.get(), uv, wrapS, wrapT, offset, border);
   }
 
   int maxLevel = (int) tex->levels.size() - 1;
-  if (filterMode == Filter_NEAREST_MIPMAP_NEAREST || filterMode == Filter_LINEAR_MIPMAP_NEAREST) {
+  if (filterMin == Filter_NEAREST_MIPMAP_NEAREST || filterMin == Filter_LINEAR_MIPMAP_NEAREST) {
     int level = glm::clamp((int) std::ceil(lod + 0.5f) - 1, 0, maxLevel);
     const Buffer<RGBA> *buf = tex->levels[level]->buffer.get();
-    return (filterMode == Filter_NEAREST_MIPMAP_NEAREST)
-               ? sampleNearestRGBA8Float4(buf, uv, wrapMode, offset, border)
-               : sampleBilinearRGBA8Float4(buf, uv, wrapMode, offset, border);
+    return (filterMin == Filter_NEAREST_MIPMAP_NEAREST)
+               ? sampleNearestRGBA8Float4(buf, uv, wrapS, wrapT, offset, border)
+               : sampleBilinearRGBA8Float4(buf, uv, wrapS, wrapT, offset, border);
   }
 
   int levelHi = glm::clamp((int) std::floor(lod), 0, maxLevel);
   int levelLo = glm::clamp(levelHi + 1, 0, maxLevel);
   const Buffer<RGBA> *bufHi = tex->levels[levelHi]->buffer.get();
-  bool isNearest = (filterMode == Filter_NEAREST_MIPMAP_LINEAR);
-  glm::vec4 hi = isNearest ? sampleNearestRGBA8Float4(bufHi, uv, wrapMode, offset, border)
-                           : sampleBilinearRGBA8Float4(bufHi, uv, wrapMode, offset, border);
+  bool isNearest = (filterMin == Filter_NEAREST_MIPMAP_LINEAR);
+  glm::vec4 hi = isNearest ? sampleNearestRGBA8Float4(bufHi, uv, wrapS, wrapT, offset, border)
+                           : sampleBilinearRGBA8Float4(bufHi, uv, wrapS, wrapT, offset, border);
   if (levelHi == levelLo) {
     return hi;
   }
   const Buffer<RGBA> *bufLo = tex->levels[levelLo]->buffer.get();
-  glm::vec4 lo = isNearest ? sampleNearestRGBA8Float4(bufLo, uv, wrapMode, offset, border)
-                           : sampleBilinearRGBA8Float4(bufLo, uv, wrapMode, offset, border);
+  glm::vec4 lo = isNearest ? sampleNearestRGBA8Float4(bufLo, uv, wrapS, wrapT, offset, border)
+                           : sampleBilinearRGBA8Float4(bufLo, uv, wrapS, wrapT, offset, border);
   return simdLerpVec4(hi, lo, lod - std::floor(lod));
 }
 
@@ -335,19 +356,19 @@ static inline glm::vec4 sampleTextureRGBA8Float4(TextureImageSoft<RGBA> *tex, gl
 // ---------------------------------------------------------------------------
 
 static inline void computeQuadLevelFetch(QuadLevelFetch &lvl, const Buffer<RGBA> *buffer,
-                                         SimdF4 u4, SimdF4 v4, WrapMode wrap, bool nearest) {
+                                         SimdF4 u4, SimdF4 v4, WrapMode wrapS, WrapMode wrapT, bool nearest) {
   int w = (int) buffer->getWidth();
   int h = (int) buffer->getHeight();
   SimdF4 fw = SimdF4::splat((float) w);
   SimdF4 fh = SimdF4::splat((float) h);
 
-  lvl.checkBorder = (wrap == Wrap_CLAMP_TO_BORDER);
+  lvl.checkBorder = (wrapS == Wrap_CLAMP_TO_BORDER || wrapT == Wrap_CLAMP_TO_BORDER);
   if (nearest) {
     SimdI4 x = SimdF4::toInt(SimdF4::floor(u4 * fw));
     SimdI4 y = SimdF4::toInt(SimdF4::floor(v4 * fh));
     SimdI4 m = SimdI4::splat(-1);
-    SimdI4 wx = wrapCoord4(x, w, wrap, m);
-    SimdI4 wy = wrapCoord4(y, h, wrap, m);
+    SimdI4 wx = wrapCoord4(x, w, wrapS, m);
+    SimdI4 wy = wrapCoord4(y, h, wrapT, m);
     texelIndex4Fast(buffer, wx, wy).store(lvl.off00);
     if (lvl.checkBorder) {
       m.store(lvl.mask00);
@@ -369,10 +390,10 @@ static inline void computeQuadLevelFetch(QuadLevelFetch &lvl, const Buffer<RGBA>
 
   SimdI4 mx0 = SimdI4::splat(-1), mx1 = SimdI4::splat(-1);
   SimdI4 my0 = SimdI4::splat(-1), my1 = SimdI4::splat(-1);
-  SimdI4 wx0 = wrapCoord4(x0, w, wrap, mx0);
-  SimdI4 wx1 = wrapCoord4(x1, w, wrap, mx1);
-  SimdI4 wy0 = wrapCoord4(y0, h, wrap, my0);
-  SimdI4 wy1 = wrapCoord4(y1, h, wrap, my1);
+  SimdI4 wx0 = wrapCoord4(x0, w, wrapS, mx0);
+  SimdI4 wx1 = wrapCoord4(x1, w, wrapS, mx1);
+  SimdI4 wy0 = wrapCoord4(y0, h, wrapT, my0);
+  SimdI4 wy1 = wrapCoord4(y1, h, wrapT, my1);
 
   texelIndex4Fast(buffer, wx0, wy0).store(lvl.off00);
   texelIndex4Fast(buffer, wx1, wy0).store(lvl.off10);
@@ -429,7 +450,7 @@ class BaseSampler2D : public BaseSampler<T> {
     tex_ = tex;
     BaseSampler<T>::width_ = (tex_ == nullptr) ? 0 : tex_->getWidth();
     BaseSampler<T>::height_ = (tex_ == nullptr) ? 0 : tex_->getHeight();
-    BaseSampler<T>::useMipmaps = BaseSampler<T>::filterMode_ > Filter_LINEAR;
+    BaseSampler<T>::useMipmaps = BaseSampler<T>::filterMin_ > Filter_LINEAR;
   }
 
   inline TextureImageSoft<T> *getImage() const { return tex_; }
@@ -483,35 +504,40 @@ void TextureImageSoft<T>::generateMipmap(bool sample) {
 template<typename T>
 T BaseSampler<T>::textureImpl(TextureImageSoft<T> *tex, glm::vec2 &uv, float lod, glm::ivec2 offset) {
   if (tex != nullptr && !tex->empty()) {
-    if (filterMode_ == Filter_NEAREST) {
-      return sampleNearest(tex->levels[0]->buffer.get(), uv, wrapMode_, offset, borderColor_);
+    if (lod <= 0.f) {
+      return (filterMag_ == Filter_NEAREST)
+                 ? sampleNearest(tex->levels[0]->buffer.get(), uv, wrapS_, wrapT_, offset, borderColor_)
+                 : sampleBilinear(tex->levels[0]->buffer.get(), uv, wrapS_, wrapT_, offset, borderColor_);
     }
-    if (filterMode_ == Filter_LINEAR) {
-      return sampleBilinear(tex->levels[0]->buffer.get(), uv, wrapMode_, offset, borderColor_);
+    if (filterMin_ == Filter_NEAREST) {
+      return sampleNearest(tex->levels[0]->buffer.get(), uv, wrapS_, wrapT_, offset, borderColor_);
+    }
+    if (filterMin_ == Filter_LINEAR) {
+      return sampleBilinear(tex->levels[0]->buffer.get(), uv, wrapS_, wrapT_, offset, borderColor_);
     }
 
     int max_level = (int) tex->levels.size() - 1;
-    if (filterMode_ == Filter_NEAREST_MIPMAP_NEAREST || filterMode_ == Filter_LINEAR_MIPMAP_NEAREST) {
+    if (filterMin_ == Filter_NEAREST_MIPMAP_NEAREST || filterMin_ == Filter_LINEAR_MIPMAP_NEAREST) {
       int level = glm::clamp((int) std::ceil(lod + 0.5f) - 1, 0, max_level);
-      if (filterMode_ == Filter_NEAREST_MIPMAP_NEAREST) {
-        return sampleNearest(tex->levels[level]->buffer.get(), uv, wrapMode_, offset, borderColor_);
+      if (filterMin_ == Filter_NEAREST_MIPMAP_NEAREST) {
+        return sampleNearest(tex->levels[level]->buffer.get(), uv, wrapS_, wrapT_, offset, borderColor_);
       }
-      return sampleBilinear(tex->levels[level]->buffer.get(), uv, wrapMode_, offset, borderColor_);
+      return sampleBilinear(tex->levels[level]->buffer.get(), uv, wrapS_, wrapT_, offset, borderColor_);
     }
 
-    if (filterMode_ == Filter_NEAREST_MIPMAP_LINEAR || filterMode_ == Filter_LINEAR_MIPMAP_LINEAR) {
+    if (filterMin_ == Filter_NEAREST_MIPMAP_LINEAR || filterMin_ == Filter_LINEAR_MIPMAP_LINEAR) {
       int level_hi = glm::clamp((int) std::floor(lod), 0, max_level);
       int level_lo = glm::clamp(level_hi + 1, 0, max_level);
 
-      T texel_hi = (filterMode_ == Filter_NEAREST_MIPMAP_LINEAR)
-                       ? sampleNearest(tex->levels[level_hi]->buffer.get(), uv, wrapMode_, offset, borderColor_)
-                       : sampleBilinear(tex->levels[level_hi]->buffer.get(), uv, wrapMode_, offset, borderColor_);
+      T texel_hi = (filterMin_ == Filter_NEAREST_MIPMAP_LINEAR)
+                       ? sampleNearest(tex->levels[level_hi]->buffer.get(), uv, wrapS_, wrapT_, offset, borderColor_)
+                       : sampleBilinear(tex->levels[level_hi]->buffer.get(), uv, wrapS_, wrapT_, offset, borderColor_);
       if (level_hi == level_lo) {
         return texel_hi;
       }
-      T texel_lo = (filterMode_ == Filter_NEAREST_MIPMAP_LINEAR)
-                       ? sampleNearest(tex->levels[level_lo]->buffer.get(), uv, wrapMode_, offset, borderColor_)
-                       : sampleBilinear(tex->levels[level_lo]->buffer.get(), uv, wrapMode_, offset, borderColor_);
+      T texel_lo = (filterMin_ == Filter_NEAREST_MIPMAP_LINEAR)
+                       ? sampleNearest(tex->levels[level_lo]->buffer.get(), uv, wrapS_, wrapT_, offset, borderColor_)
+                       : sampleBilinear(tex->levels[level_lo]->buffer.get(), uv, wrapS_, wrapT_, offset, borderColor_);
       return glm::mix(texel_hi, texel_lo, lod - std::floor(lod));
     }
   }
@@ -519,12 +545,12 @@ T BaseSampler<T>::textureImpl(TextureImageSoft<T> *tex, glm::vec2 &uv, float lod
 }
 
 template<typename T>
-T BaseSampler<T>::pixelWithWrapMode(Buffer<T> *buffer, int x, int y, WrapMode wrap, T border) {
+T BaseSampler<T>::pixelWithWrapMode(Buffer<T> *buffer, int x, int y, WrapMode wrapS, WrapMode wrapT, T border) {
   int w = (int) buffer->getWidth();
   int h = (int) buffer->getHeight();
   bool inBounds = true;
-  x = wrapCoordScalar(x, w, wrap, inBounds);
-  y = wrapCoordScalar(y, h, wrap, inBounds);
+  x = wrapCoordScalar(x, w, wrapS, inBounds);
+  y = wrapCoordScalar(y, h, wrapT, inBounds);
   if (!inBounds) {
     return border;
   }
@@ -532,7 +558,7 @@ T BaseSampler<T>::pixelWithWrapMode(Buffer<T> *buffer, int x, int y, WrapMode wr
 }
 
 template<typename T>
-T BaseSampler<T>::sampleNearest(Buffer<T> *buffer, glm::vec2 &uv, WrapMode wrap, glm::ivec2 &offset, T border) {
+T BaseSampler<T>::sampleNearest(Buffer<T> *buffer, glm::vec2 &uv, WrapMode wrapS, WrapMode wrapT, glm::ivec2 &offset, T border) {
   int w = (int) buffer->getWidth();
   int h = (int) buffer->getHeight();
   int x = (int) std::floor(uv.x * (float) w) + offset.x;
@@ -541,15 +567,15 @@ T BaseSampler<T>::sampleNearest(Buffer<T> *buffer, glm::vec2 &uv, WrapMode wrap,
   if (x >= 0 && x < w && y >= 0 && y < h) {
     return buffer->getRawDataPtr()[texelIndexFast(buffer, x, y)];
   }
-  return pixelWithWrapMode(buffer, x, y, wrap, border);
+  return pixelWithWrapMode(buffer, x, y, wrapS, wrapT, border);
 }
 
 template<typename T>
-T BaseSampler<T>::sampleBilinear(Buffer<T> *buffer, glm::vec2 &uv, WrapMode wrap, glm::ivec2 &offset, T border) {
+T BaseSampler<T>::sampleBilinear(Buffer<T> *buffer, glm::vec2 &uv, WrapMode wrapS, WrapMode wrapT, glm::ivec2 &offset, T border) {
   glm::vec2 texUV = uv * glm::vec2(buffer->getWidth(), buffer->getHeight());
   texUV.x += (float) offset.x;
   texUV.y += (float) offset.y;
-  return samplePixelBilinear(buffer, texUV, wrap, border);
+  return samplePixelBilinear(buffer, texUV, wrapS, wrapT, border);
 }
 
 template<typename T>
@@ -560,7 +586,7 @@ void BaseSampler<T>::sampleBufferBilinear(Buffer<T> *buffer_out, Buffer<T> *buff
   for (int y = 0; y < (int) buffer_out->getHeight(); y++) {
     for (int x = 0; x < (int) buffer_out->getWidth(); x++) {
       glm::vec2 uv = glm::vec2((float) x * ratio_x, (float) y * ratio_y) + delta;
-      auto color = samplePixelBilinear(buffer_in, uv, Wrap_CLAMP_TO_EDGE, border);
+      auto color = samplePixelBilinear(buffer_in, uv, Wrap_CLAMP_TO_EDGE, Wrap_CLAMP_TO_EDGE, border);
       buffer_out->set(x, y, color);
     }
   }
@@ -592,14 +618,14 @@ inline void BaseSampler<RGBA>::sampleBufferBilinear(Buffer<RGBA> *buffer_out, Bu
   for (int y = 0; y < outH; y++) {
     for (int x = 0; x < outW; x++) {
       glm::vec2 uv = glm::vec2((float) x * ratio_x, (float) y * ratio_y) + delta;
-      auto color = samplePixelBilinear(buffer_in, uv, Wrap_CLAMP_TO_EDGE, border);
+      auto color = samplePixelBilinear(buffer_in, uv, Wrap_CLAMP_TO_EDGE, Wrap_CLAMP_TO_EDGE, border);
       buffer_out->set(x, y, color);
     }
   }
 }
 
 template<typename T>
-T BaseSampler<T>::samplePixelBilinear(Buffer<T> *buffer, glm::vec2 uv, WrapMode wrap, T border) {
+T BaseSampler<T>::samplePixelBilinear(Buffer<T> *buffer, glm::vec2 uv, WrapMode wrapS, WrapMode wrapT, T border) {
   float fx = uv.x - 0.5f;
   float fy = uv.y - 0.5f;
   int x = (int) std::floor(fx);
@@ -620,10 +646,10 @@ T BaseSampler<T>::samplePixelBilinear(Buffer<T> *buffer, glm::vec2 uv, WrapMode 
     s3 = row1[0];
     s4 = row1[1];
   } else {
-    s1 = pixelWithWrapMode(buffer, x, y, wrap, border);
-    s2 = pixelWithWrapMode(buffer, x + 1, y, wrap, border);
-    s3 = pixelWithWrapMode(buffer, x, y + 1, wrap, border);
-    s4 = pixelWithWrapMode(buffer, x + 1, y + 1, wrap, border);
+    s1 = pixelWithWrapMode(buffer, x, y, wrapS, wrapT, border);
+    s2 = pixelWithWrapMode(buffer, x + 1, y, wrapS, wrapT, border);
+    s3 = pixelWithWrapMode(buffer, x, y + 1, wrapS, wrapT, border);
+    s4 = pixelWithWrapMode(buffer, x + 1, y + 1, wrapS, wrapT, border);
   }
   return glm::mix(glm::mix(s1, s2, ux), glm::mix(s3, s4, ux), uy);
 }
@@ -636,8 +662,10 @@ template<typename T>
 class BaseSamplerCube : public BaseSampler<T> {
  public:
   BaseSamplerCube() {
-    BaseSampler<T>::wrapMode_ = Wrap_CLAMP_TO_EDGE;
-    BaseSampler<T>::filterMode_ = Filter_LINEAR;
+    BaseSampler<T>::wrapS_ = Wrap_CLAMP_TO_EDGE;
+    BaseSampler<T>::wrapT_ = Wrap_CLAMP_TO_EDGE;
+    BaseSampler<T>::filterMin_ = Filter_LINEAR;
+    BaseSampler<T>::filterMag_ = Filter_LINEAR;
   }
 
   inline void setImage(TextureImageSoft<T> *tex, int idx) {
@@ -645,7 +673,7 @@ class BaseSamplerCube : public BaseSampler<T> {
     if (idx == 0) {
       BaseSampler<T>::width_ = (tex == nullptr) ? 0 : tex->getWidth();
       BaseSampler<T>::height_ = (tex == nullptr) ? 0 : tex->getHeight();
-      BaseSampler<T>::useMipmaps = BaseSampler<T>::filterMode_ > Filter_LINEAR;
+      BaseSampler<T>::useMipmaps = BaseSampler<T>::filterMin_ > Filter_LINEAR;
     }
   }
 
@@ -749,6 +777,7 @@ class BaseSamplerCube : public BaseSampler<T> {
 
 class SamplerSoft {
  public:
+  virtual ~SamplerSoft() = default;
   virtual TextureType texType() = 0;
   virtual void setTexture(const std::shared_ptr<Texture> &tex) = 0;
 };
@@ -760,9 +789,13 @@ class Sampler2DSoft : public SamplerSoft {
 
   void setTexture(const std::shared_ptr<Texture> &tex) override {
     tex_ = dynamic_cast<TextureSoft<T> *>(tex.get());
+    if (!tex_) {
+      return;
+    }
+    const auto &desc = tex_->getSamplerDesc();
     tex_->getBorderColor(sampler_.borderColor());
-    sampler_.setFilterMode(tex_->getSamplerDesc().filterMin);
-    sampler_.setWrapMode(tex_->getSamplerDesc().wrapS);
+    sampler_.setFilterMode(desc.filterMin, desc.filterMag);
+    sampler_.setWrapMode(desc.wrapS, desc.wrapT);
     sampler_.setImage(&tex_->getImage());
   }
 
@@ -770,7 +803,7 @@ class Sampler2DSoft : public SamplerSoft {
   inline size_t width() const { return sampler_.width(); }
   inline size_t height() const { return sampler_.height(); }
   inline bool useMipmaps() const { return sampler_.useMipmapsEnabled(); }
-  inline WrapMode wrapMode() const { return sampler_.wrapMode(); }
+  inline WrapMode wrapMode() const { return sampler_.wrapS(); }
   inline FilterMode filterMode() const { return sampler_.filterMode(); }
   inline TextureImageSoft<T> *getImage() const { return sampler_.getImage(); }
   inline const T &borderColor() const { return sampler_.borderColor(); }
@@ -797,7 +830,8 @@ class Sampler2DSoft : public SamplerSoft {
 template<>
 inline glm::vec4 Sampler2DSoft<RGBA>::texture2DLodFloat4(glm::vec2 coord, float lod, glm::ivec2 offset) const {
   return sampleTextureRGBA8Float4(sampler_.getImage(), coord, lod, offset,
-                                  sampler_.filterMode(), sampler_.wrapMode(), sampler_.borderColor());
+                                  sampler_.filterMode(), sampler_.filterMag(),
+                                  sampler_.wrapS(), sampler_.wrapT(), sampler_.borderColor());
 }
 
 template<>
@@ -808,7 +842,8 @@ inline bool Sampler2DSoft<RGBA>::planMatches(const QuadSample2DPlan &plan) const
   }
   if (plan.width != sampler_.width() || plan.height != sampler_.height() ||
       plan.levelCount != img->levels.size() ||
-      plan.wrap != sampler_.wrapMode() || plan.filter != sampler_.filterMode()) {
+      plan.wrapS != sampler_.wrapS() || plan.wrapT != sampler_.wrapT() ||
+      plan.filterMin != sampler_.filterMode() || plan.filterMag != sampler_.filterMag()) {
     return false;
   }
   if (img->levels[plan.levelHi]->buffer->getLayout() != plan.layoutHi) {
@@ -828,42 +863,52 @@ inline void Sampler2DSoft<RGBA>::prepareQuadPlan(QuadSample2DPlan &plan, SimdF4 
     return;
   }
 
-  FilterMode fm = sampler_.filterMode();
-  WrapMode wm = sampler_.wrapMode();
+  FilterMode fMin = sampler_.filterMode();
+  FilterMode fMag = sampler_.filterMag();
+  WrapMode wS = sampler_.wrapS();
+  WrapMode wT = sampler_.wrapT();
   int maxLevel = (int) img->levels.size() - 1;
 
   plan.width = sampler_.width();
   plan.height = sampler_.height();
   plan.levelCount = img->levels.size();
-  plan.wrap = wm;
-  plan.filter = fm;
-  plan.nearest = (fm == Filter_NEAREST || fm == Filter_NEAREST_MIPMAP_NEAREST || fm == Filter_NEAREST_MIPMAP_LINEAR);
+  plan.wrapS = wS;
+  plan.wrapT = wT;
+  plan.filterMin = fMin;
+  plan.filterMag = fMag;
   plan.trilinear = false;
   plan.mipFrac = 0.f;
 
-  if (fm == Filter_NEAREST || fm == Filter_LINEAR) {
+  if (lod <= 0.f) {
+    plan.nearest = (fMag == Filter_NEAREST);
     plan.levelHi = 0;
     plan.levelLo = 0;
-  } else if (fm == Filter_NEAREST_MIPMAP_NEAREST || fm == Filter_LINEAR_MIPMAP_NEAREST) {
-    plan.levelHi = glm::clamp((int) std::ceil(lod + 0.5f) - 1, 0, maxLevel);
-    plan.levelLo = plan.levelHi;
   } else {
-    plan.levelHi = glm::clamp((int) std::floor(lod), 0, maxLevel);
-    plan.levelLo = glm::clamp(plan.levelHi + 1, 0, maxLevel);
-    if (plan.levelHi != plan.levelLo) {
-      plan.trilinear = true;
-      plan.mipFrac = lod - std::floor(lod);
+    plan.nearest = (fMin == Filter_NEAREST || fMin == Filter_NEAREST_MIPMAP_NEAREST || fMin == Filter_NEAREST_MIPMAP_LINEAR);
+    if (fMin == Filter_NEAREST || fMin == Filter_LINEAR) {
+      plan.levelHi = 0;
+      plan.levelLo = 0;
+    } else if (fMin == Filter_NEAREST_MIPMAP_NEAREST || fMin == Filter_LINEAR_MIPMAP_NEAREST) {
+      plan.levelHi = glm::clamp((int) std::ceil(lod + 0.5f) - 1, 0, maxLevel);
+      plan.levelLo = plan.levelHi;
+    } else {
+      plan.levelHi = glm::clamp((int) std::floor(lod), 0, maxLevel);
+      plan.levelLo = glm::clamp(plan.levelHi + 1, 0, maxLevel);
+      if (plan.levelHi != plan.levelLo) {
+        plan.trilinear = true;
+        plan.mipFrac = lod - std::floor(lod);
+      }
     }
   }
 
   const Buffer<RGBA> *bufHi = img->levels[plan.levelHi]->buffer.get();
   plan.layoutHi = bufHi->getLayout();
-  computeQuadLevelFetch(plan.hi, bufHi, u4, v4, wm, plan.nearest);
+  computeQuadLevelFetch(plan.hi, bufHi, u4, v4, wS, wT, plan.nearest);
 
   if (plan.trilinear) {
     const Buffer<RGBA> *bufLo = img->levels[plan.levelLo]->buffer.get();
     plan.layoutLo = bufLo->getLayout();
-    computeQuadLevelFetch(plan.lo, bufLo, u4, v4, wm, plan.nearest);
+    computeQuadLevelFetch(plan.lo, bufLo, u4, v4, wS, wT, plan.nearest);
   } else {
     plan.layoutLo = plan.layoutHi;
   }
@@ -907,9 +952,13 @@ class SamplerCubeSoft : public SamplerSoft {
 
   void setTexture(const std::shared_ptr<Texture> &tex) override {
     tex_ = dynamic_cast<TextureSoft<T> *>(tex.get());
+    if (!tex_) {
+      return;
+    }
+    const auto &desc = tex_->getSamplerDesc();
     tex_->getBorderColor(sampler_.borderColor());
-    sampler_.setFilterMode(tex_->getSamplerDesc().filterMin);
-    sampler_.setWrapMode(tex_->getSamplerDesc().wrapS);
+    sampler_.setFilterMode(desc.filterMin, desc.filterMag);
+    sampler_.setWrapMode(desc.wrapS, desc.wrapT);
     for (int i = 0; i < 6; i++) {
       sampler_.setImage(&tex_->getImage((CubeMapFace) i), i);
     }
@@ -936,7 +985,8 @@ inline glm::vec4 SamplerCubeSoft<RGBA>::textureCubeLodFloat4(glm::vec3 coord, fl
   glm::vec2 uv;
   BaseSamplerCube<RGBA>::convertXYZ2UV(coord.x, coord.y, coord.z, &face, &uv.x, &uv.y);
   return sampleTextureRGBA8Float4(sampler_.getImage(face), uv, lod, glm::ivec2(0),
-                                  sampler_.filterMode(), sampler_.wrapMode(), sampler_.borderColor());
+                                  sampler_.filterMode(), sampler_.filterMag(),
+                                  sampler_.wrapS(), sampler_.wrapT(), sampler_.borderColor());
 }
 
 template<>
@@ -961,28 +1011,34 @@ inline void SamplerCubeSoft<RGBA>::textureCubeLod4Float4(const glm::vec3 dirs[4]
       lods[0] == lods[1] && lods[0] == lods[2] && lods[0] == lods[3]) {
     TextureImageSoft<RGBA> *img = sampler_.getImage(faces[0]);
     if (img != nullptr && !img->empty()) {
-      FilterMode fm = sampler_.filterMode();
-      WrapMode wm = sampler_.wrapMode();
-      bool nearest = (fm == Filter_NEAREST || fm == Filter_NEAREST_MIPMAP_NEAREST || fm == Filter_NEAREST_MIPMAP_LINEAR);
+      FilterMode fMin = sampler_.filterMode();
+      FilterMode fMag = sampler_.filterMag();
+      WrapMode wS = sampler_.wrapS();
+      WrapMode wT = sampler_.wrapT();
+      bool nearest = (lods[0] <= 0.f)
+                         ? (fMag == Filter_NEAREST)
+                         : (fMin == Filter_NEAREST || fMin == Filter_NEAREST_MIPMAP_NEAREST || fMin == Filter_NEAREST_MIPMAP_LINEAR);
       int maxLevel = (int) img->levels.size() - 1;
       int levelHi = 0, levelLo = 0;
       float frac = 0.f;
-      if (fm == Filter_NEAREST_MIPMAP_NEAREST || fm == Filter_LINEAR_MIPMAP_NEAREST) {
-        levelHi = levelLo = glm::clamp((int) std::ceil(lods[0] + 0.5f) - 1, 0, maxLevel);
-      } else if (fm == Filter_NEAREST_MIPMAP_LINEAR || fm == Filter_LINEAR_MIPMAP_LINEAR) {
-        levelHi = glm::clamp((int) std::floor(lods[0]), 0, maxLevel);
-        levelLo = glm::clamp(levelHi + 1, 0, maxLevel);
-        frac = lods[0] - std::floor(lods[0]);
+      if (lods[0] > 0.f) {
+        if (fMin == Filter_NEAREST_MIPMAP_NEAREST || fMin == Filter_LINEAR_MIPMAP_NEAREST) {
+          levelHi = levelLo = glm::clamp((int) std::ceil(lods[0] + 0.5f) - 1, 0, maxLevel);
+        } else if (fMin == Filter_NEAREST_MIPMAP_LINEAR || fMin == Filter_LINEAR_MIPMAP_LINEAR) {
+          levelHi = glm::clamp((int) std::floor(lods[0]), 0, maxLevel);
+          levelLo = glm::clamp(levelHi + 1, 0, maxLevel);
+          frac = lods[0] - std::floor(lods[0]);
+        }
       }
       QuadLevelFetch qHi;
       const Buffer<RGBA> *bufHi = img->levels[levelHi]->buffer.get();
-      computeQuadLevelFetch(qHi, bufHi, u4, v4, wm, nearest);
+      computeQuadLevelFetch(qHi, bufHi, u4, v4, wS, wT, nearest);
       evalQuadLevelRGBA8(qHi, bufHi, sampler_.borderColor(), nearest, activeMask, out);
       if (levelHi != levelLo) {
         QuadLevelFetch qLo;
         glm::vec4 loOut[4];
         const Buffer<RGBA> *bufLo = img->levels[levelLo]->buffer.get();
-        computeQuadLevelFetch(qLo, bufLo, u4, v4, wm, nearest);
+        computeQuadLevelFetch(qLo, bufLo, u4, v4, wS, wT, nearest);
         evalQuadLevelRGBA8(qLo, bufLo, sampler_.borderColor(), nearest, activeMask, loOut);
         for (int i = 0; i < 4; i++) {
           out[i] = simdLerpVec4(out[i], loOut[i], frac);
@@ -995,13 +1051,15 @@ inline void SamplerCubeSoft<RGBA>::textureCubeLod4Float4(const glm::vec3 dirs[4]
   alignas(16) float uArr[4], vArr[4];
   u4.store(uArr);
   v4.store(vArr);
-  FilterMode fm = sampler_.filterMode();
-  WrapMode wm = sampler_.wrapMode();
+  FilterMode fMin = sampler_.filterMode();
+  FilterMode fMag = sampler_.filterMag();
+  WrapMode wS = sampler_.wrapS();
+  WrapMode wT = sampler_.wrapT();
   RGBA border = sampler_.borderColor();
   for (int i = 0; i < 4; i++) {
     if (!(activeMask & (1u << i))) continue;
     out[i] = sampleTextureRGBA8Float4(sampler_.getImage(faces[i]), glm::vec2(uArr[i], vArr[i]),
-                                      lods[i], glm::ivec2(0), fm, wm, border);
+                                      lods[i], glm::ivec2(0), fMin, fMag, wS, wT, border);
   }
 }
 

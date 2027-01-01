@@ -6,14 +6,16 @@
 
 #pragma once
 
+#include <memory>
+#include "Base/Logger.h"
 #include "Camera.h"
-#include "OrbitController.h"
 #include "ConfigPanel.h"
 #include "ModelLoader.h"
-#include "ViewerSoftware.h"
-#include "ViewerOpenGL.h"
-#include "ViewerVulkan.h"
+#include "OrbitController.h"
 #include "RenderDebug.h"
+#include "ViewerOpenGL.h"
+#include "ViewerSoftware.h"
+#include "ViewerVulkan.h"
 
 namespace SoftGL {
 namespace View {
@@ -22,6 +24,10 @@ namespace View {
 
 class ViewerManager {
  public:
+  ~ViewerManager() {
+    destroy();
+  }
+
   bool create(void *window, int width, int height, int outTexId) {
     window_ = window;
     width_ = width;
@@ -30,7 +36,9 @@ class ViewerManager {
 
     // camera
     camera_ = std::make_shared<Camera>();
-    camera_->setPerspective(glm::radians(CAMERA_FOV), (float) width / (float) height, CAMERA_NEAR, CAMERA_FAR);
+    camera_->setPerspective(glm::radians(CAMERA_FOV),
+                            static_cast<float>(width) / static_cast<float>(height),
+                            CAMERA_NEAR, CAMERA_FAR);
 
     // orbit controller
     orbitController_ = std::make_shared<SmoothOrbitController>(std::make_shared<OrbitController>(*camera_));
@@ -39,19 +47,7 @@ class ViewerManager {
     config_ = std::make_shared<Config>();
     configPanel_ = std::make_shared<ConfigPanel>(*config_);
 
-    // viewer software
-    auto viewer_soft = std::make_shared<ViewerSoftware>(*config_, *camera_);
-    viewers_[Renderer_SOFT] = std::move(viewer_soft);
-
-    // viewer opengl
-    auto viewer_opengl = std::make_shared<ViewerOpenGL>(*config_, *camera_);
-    viewers_[Renderer_OPENGL] = std::move(viewer_opengl);
-
-    // viewer vulkan
-    auto viewer_vulkan = std::make_shared<ViewerVulkan>(*config_, *camera_);
-    viewers_[Renderer_Vulkan] = std::move(viewer_vulkan);
-
-    // model loader
+    // model loader (pure CPU assets, independent of active backend)
     modelLoader_ = std::make_shared<ModelLoader>(*config_);
 
     // setup config panel actions callback
@@ -66,13 +62,12 @@ class ViewerManager {
       orbitController_->reset();
     });
     configPanel_->setResetMipmapsFunc([&]() -> void {
-      waitRenderIdle();
-      modelLoader_->getScene().model->resetStates();
+      // Viewer detects config_.mipmaps change automatically on next drawFrame()
     });
     configPanel_->setResetReverseZFunc([&]() -> void {
-      waitRenderIdle();
-      auto &viewer = viewers_[config_->rendererType];
-      viewer->resetReverseZ();
+      if (viewer_) {
+        viewer_->resetReverseZ();
+      }
     });
     configPanel_->setReloadModelFunc([&](const std::string &path) -> bool {
       waitRenderIdle();
@@ -87,9 +82,13 @@ class ViewerManager {
     });
     configPanel_->setUpdateLightFunc([&](glm::vec3 &position, glm::vec3 &color) -> void {
       auto &scene = modelLoader_->getScene();
-      scene.pointLight.vertexes[0].a_position = position;
-      scene.pointLight.UpdateVertexes();
-      scene.pointLight.material->baseColor = glm::vec4(color, 1.f);
+      if (!scene.pointLight.vertexes.empty() && scene.pointLight.vertexes[0].a_position != position) {
+        scene.pointLight.vertexes[0].a_position = position;
+        scene.pointLight.markVertexesDirty();
+      }
+      if (scene.pointLight.material) {
+        scene.pointLight.material->baseColor = glm::vec4(color, 1.f);
+      }
     });
   }
 
@@ -98,45 +97,36 @@ class ViewerManager {
     camera_->update();
     configPanel_->update();
 
-    // update triangle count
     config_->triangleCount_ = modelLoader_->getModelPrimitiveCnt();
 
-    auto &viewer = viewers_[config_->rendererType];
-    if (rendererType_ != config_->rendererType) {
-      // change render type need to reset all model states
-      resetStates();
-      rendererType_ = config_->rendererType;
-      viewer->create(width_, height_, outTexId_);
+    // Single-active-backend lifecycle: destroy old backend completely before creating the new one
+    if (rendererType_ != config_->rendererType || !viewer_) {
+      switchBackend(config_->rendererType);
+      if (!viewer_) {
+        return outTexId_;
+      }
     }
-    viewer->configRenderer();
+
+    viewer_->configRenderer();
     if (dumpFrame_) {
-      RenderDebugger::startFrameCapture(viewer->getDevicePointer());
+      RenderDebugger::startFrameCapture(viewer_->getDevicePointer());
     }
-    viewer->drawFrame(modelLoader_->getScene());
+    viewer_->drawFrame(modelLoader_->getScene());
     if (dumpFrame_) {
       dumpFrame_ = false;
-      RenderDebugger::endFrameCapture(viewer->getDevicePointer());
+      RenderDebugger::endFrameCapture(viewer_->getDevicePointer());
     }
-    return viewer->swapBuffer();
+    return viewer_->swapBuffer();
   }
 
   inline void destroy() {
-    resetStates();
-    for (auto &it : viewers_) {
-      it.second->destroy();
-    }
+    destroyActiveViewer();
   }
 
   inline void waitRenderIdle() {
-    if (rendererType_ != RENDER_TYPE_NONE) {
-      viewers_[rendererType_]->waitRenderIdle();
+    if (viewer_) {
+      viewer_->waitRenderIdle();
     }
-  }
-
-  inline void resetStates() {
-    waitRenderIdle();
-    modelLoader_->resetAllModelStates();
-    modelLoader_->getScene().resetStates();
   }
 
   inline void drawPanel() {
@@ -150,9 +140,22 @@ class ViewerManager {
   }
 
   inline void updateSize(int width, int height) {
+    if (width <= 0 || height <= 0) {
+      return;
+    }
     width_ = width;
     height_ = height;
-    configPanel_->updateSize(width, height);
+    if (camera_) {
+      camera_->setPerspective(glm::radians(CAMERA_FOV),
+                              static_cast<float>(width) / static_cast<float>(height),
+                              CAMERA_NEAR, CAMERA_FAR);
+    }
+    if (viewer_) {
+      viewer_->resize(width, height);
+    }
+    if (configPanel_) {
+      configPanel_->updateSize(width, height);
+    }
   }
 
   inline void updateGestureZoom(float x, float y) {
@@ -179,6 +182,47 @@ class ViewerManager {
   }
 
  private:
+  void destroyActiveViewer() {
+    if (viewer_) {
+      // Ensure main window OpenGL is done reading the previous backend's output texture
+      if (glFinish) {
+        glFinish();
+      }
+      viewer_->destroy();
+      viewer_.reset();
+    }
+    rendererType_ = RENDER_TYPE_NONE;
+  }
+
+  void switchBackend(int targetType) {
+    destroyActiveViewer();
+
+    std::unique_ptr<Viewer> nextViewer;
+    switch (targetType) {
+      case Renderer_SOFT:
+        nextViewer.reset(new ViewerSoftware(*config_, *camera_));
+        break;
+      case Renderer_OPENGL:
+        nextViewer.reset(new ViewerOpenGL(*config_, *camera_));
+        break;
+      case Renderer_Vulkan:
+        nextViewer.reset(new ViewerVulkan(*config_, *camera_));
+        break;
+      default:
+        LOGE("ViewerManager: unsupported renderer type %d", targetType);
+        return;
+    }
+
+    if (!nextViewer->create(width_, height_, outTexId_)) {
+      LOGE("ViewerManager: failed to create viewer for renderer type %d", targetType);
+      return;
+    }
+
+    viewer_ = std::move(nextViewer);
+    rendererType_ = targetType;
+  }
+
+ private:
   void *window_ = nullptr;
   int width_ = 0;
   int height_ = 0;
@@ -190,12 +234,12 @@ class ViewerManager {
   std::shared_ptr<SmoothOrbitController> orbitController_;
   std::shared_ptr<ModelLoader> modelLoader_;
 
-  std::unordered_map<int, std::shared_ptr<Viewer>> viewers_;
+  std::unique_ptr<Viewer> viewer_;
 
   int rendererType_ = RENDER_TYPE_NONE;
   bool showConfigPanel_ = true;
   bool dumpFrame_ = false;
 };
 
-}
-}
+}  // namespace View
+}  // namespace SoftGL

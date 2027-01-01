@@ -1,12 +1,16 @@
+/*
+ * SoftGLRender
+ * @author 	: keith@robot9.me
+ *
+ */
+
 #pragma once
 
 #include <glad/glad.h>
 #include "Base/Logger.h"
-#include "Render/Uniform.h"
-#include "Render/OpenGL/ShaderProgramOpenGL.h"
 #include "Render/OpenGL/OpenGLUtils.h"
-
-#define BIND_TEX_OPENGL(n) case n: GL_CHECK(glActiveTexture(GL_TEXTURE##n)); break;
+#include "Render/OpenGL/ShaderProgramOpenGL.h"
+#include "Render/Uniform.h"
 
 namespace SoftGL {
 
@@ -15,15 +19,19 @@ class UniformBlockOpenGL : public UniformBlock {
   UniformBlockOpenGL(const std::string &name, int size) : UniformBlock(name, size) {
     GL_CHECK(glGenBuffers(1, &ubo_));
     GL_CHECK(glBindBuffer(GL_UNIFORM_BUFFER, ubo_));
-    GL_CHECK(glBufferData(GL_UNIFORM_BUFFER, size, nullptr, GL_STATIC_DRAW));
+    GL_CHECK(glBufferData(GL_UNIFORM_BUFFER, size, nullptr, GL_DYNAMIC_DRAW));
   }
 
-  ~UniformBlockOpenGL() {
-    GL_CHECK(glDeleteBuffers(1, &ubo_));
+  ~UniformBlockOpenGL() override {
+    if (ubo_) {
+      GL_CHECK(glDeleteBuffers(1, &ubo_));
+      ubo_ = 0;
+    }
   }
 
   int getLocation(ShaderProgram &program) override {
-    return glGetUniformBlockIndex(program.getId(), name.c_str());
+    GLuint idx = glGetUniformBlockIndex(static_cast<GLuint>(program.getId()), name.c_str());
+    return (idx == GL_INVALID_INDEX) ? -1 : static_cast<int>(idx);
   }
 
   void bindProgram(ShaderProgram &program, int location) override {
@@ -31,20 +39,35 @@ class UniformBlockOpenGL : public UniformBlock {
       return;
     }
     auto *programGL = dynamic_cast<ShaderProgramOpenGL *>(&program);
-    int binding = programGL->getUniformBlockBinding();
-
-    GL_CHECK(glUniformBlockBinding(programGL->getId(), location, binding));
-    GL_CHECK(glBindBufferBase(GL_UNIFORM_BUFFER, binding, ubo_));
+    if (!programGL) {
+      return;
+    }
+    int binding = programGL->nextUniformBlockBinding();
+    GL_CHECK(glUniformBlockBinding(static_cast<GLuint>(programGL->getId()),
+                                   static_cast<GLuint>(location),
+                                   static_cast<GLuint>(binding)));
+    GL_CHECK(glBindBufferBase(GL_UNIFORM_BUFFER, static_cast<GLuint>(binding), ubo_));
   }
 
-  void setSubData(void *data, int len, int offset) override {
+  void setSubData(const void *data, int len, int offset) override {
+    if (!ubo_ || !data || len <= 0 || offset < 0) {
+      return;
+    }
     GL_CHECK(glBindBuffer(GL_UNIFORM_BUFFER, ubo_));
     GL_CHECK(glBufferSubData(GL_UNIFORM_BUFFER, offset, len, data));
   }
 
-  void setData(void *data, int len) override {
+  void setData(const void *data, int len) override {
+    if (!ubo_ || !data || len <= 0) {
+      return;
+    }
     GL_CHECK(glBindBuffer(GL_UNIFORM_BUFFER, ubo_));
-    GL_CHECK(glBufferData(GL_UNIFORM_BUFFER, len, data, GL_STATIC_DRAW));
+    if (len <= blockSize) {
+      GL_CHECK(glBufferSubData(GL_UNIFORM_BUFFER, 0, len, data));
+    } else {
+      blockSize = len;
+      GL_CHECK(glBufferData(GL_UNIFORM_BUFFER, len, data, GL_DYNAMIC_DRAW));
+    }
   }
 
  private:
@@ -57,36 +80,27 @@ class UniformSamplerOpenGL : public UniformSampler {
       : UniformSampler(name, type, format) {}
 
   int getLocation(ShaderProgram &program) override {
-    return glGetUniformLocation(program.getId(), name.c_str());
+    return glGetUniformLocation(static_cast<GLuint>(program.getId()), name.c_str());
   }
 
   void bindProgram(ShaderProgram &program, int location) override {
-    if (location < 0) {
+    if (location < 0 || !texTarget_) {
       return;
     }
-
     auto *programGL = dynamic_cast<ShaderProgramOpenGL *>(&program);
-    int binding = programGL->getUniformSamplerBinding();
-
-    switch (binding) {
-      BIND_TEX_OPENGL(0)
-      BIND_TEX_OPENGL(1)
-      BIND_TEX_OPENGL(2)
-      BIND_TEX_OPENGL(3)
-      BIND_TEX_OPENGL(4)
-      BIND_TEX_OPENGL(5)
-      BIND_TEX_OPENGL(6)
-      BIND_TEX_OPENGL(7)
-      default: {
-        LOGE("UniformSampler::bindProgram error: texture unit not support");
-        break;
-      }
+    if (!programGL) {
+      return;
     }
+    int binding = programGL->nextUniformSamplerBinding();
+    GL_CHECK(glActiveTexture(GL_TEXTURE0 + binding));
     GL_CHECK(glBindTexture(texTarget_, texId_));
     GL_CHECK(glUniform1i(location, binding));
   }
 
   void setTexture(const std::shared_ptr<Texture> &tex) override {
+    if (!tex) {
+      return;
+    }
     switch (tex->type) {
       case TextureType_2D:
         texTarget_ = GL_TEXTURE_2D;
@@ -95,14 +109,14 @@ class UniformSamplerOpenGL : public UniformSampler {
         texTarget_ = GL_TEXTURE_CUBE_MAP;
         break;
       default:
-        LOGE("UniformSampler::setTexture error: texture type not support");
-        break;
+        LOGE("UniformSamplerOpenGL::setTexture error: unsupported texture type");
+        return;
     }
-    texId_ = tex->getId();
+    texId_ = static_cast<GLuint>(tex->getId());
   }
 
  private:
-  GLuint texTarget_ = 0;
+  GLenum texTarget_ = 0;
   GLuint texId_ = 0;
 };
 

@@ -6,12 +6,14 @@
 
 #pragma once
 
-#include <unordered_map>
-#include <functional>
-#include "Render/PipelineStates.h"
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+#include "Base/Buffer.h"
+#include "Base/GLMInc.h"
+#include "Base/UUID.h"
 #include "Render/Texture.h"
-#include "Render/Uniform.h"
-#include "Render/ShaderProgram.h"
 
 namespace SoftGL {
 namespace View {
@@ -60,30 +62,47 @@ enum UniformBlockType {
   UniformBlock_IBLPrefilter,
 };
 
-struct UniformsScene {
-  glm::vec3 u_ambientColor;
-  glm::vec3 u_cameraPosition;
-  glm::vec3 u_pointLightPosition;
-  glm::vec3 u_pointLightColor;
+// UBO structs must match GLSL std140 layout (explicitly verified via static_assert).
+struct alignas(16) UniformsScene {
+  alignas(16) glm::vec3 u_ambientColor;
+  alignas(16) glm::vec3 u_cameraPosition;
+  alignas(16) glm::vec3 u_pointLightPosition;
+  alignas(16) glm::vec3 u_pointLightColor;
 };
+static_assert(offsetof(UniformsScene, u_ambientColor) == 0, "std140 mismatch");
+static_assert(offsetof(UniformsScene, u_cameraPosition) == 16, "std140 mismatch");
+static_assert(offsetof(UniformsScene, u_pointLightPosition) == 32, "std140 mismatch");
+static_assert(offsetof(UniformsScene, u_pointLightColor) == 48, "std140 mismatch");
+static_assert(sizeof(UniformsScene) == 64, "std140 mismatch");
 
-struct UniformsModel {
+struct alignas(16) UniformsModel {
   glm::uint32_t u_reverseZ;
-  glm::mat4 u_modelMatrix;
-  glm::mat4 u_modelViewProjectionMatrix;
-  glm::mat3 u_inverseTransposeModelMatrix;
-  glm::mat4 u_shadowMVPMatrix;
+  alignas(16) glm::mat4 u_modelMatrix;
+  alignas(16) glm::mat4 u_modelViewProjectionMatrix;
+  alignas(16) glm::mat3 u_inverseTransposeModelMatrix;
+  alignas(16) glm::mat4 u_shadowMVPMatrix;
 };
+static_assert(offsetof(UniformsModel, u_reverseZ) == 0, "std140 mismatch");
+static_assert(offsetof(UniformsModel, u_modelMatrix) == 16, "std140 mismatch");
+static_assert(offsetof(UniformsModel, u_modelViewProjectionMatrix) == 80, "std140 mismatch");
+static_assert(offsetof(UniformsModel, u_inverseTransposeModelMatrix) == 144, "std140 mismatch");
+static_assert(offsetof(UniformsModel, u_shadowMVPMatrix) == 192, "std140 mismatch");
+static_assert(sizeof(UniformsModel) == 256, "std140 mismatch");
 
-struct UniformsMaterial {
+struct alignas(16) UniformsMaterial {
   glm::uint32_t u_enableLight;
   glm::uint32_t u_enableIBL;
   glm::uint32_t u_enableShadow;
 
   glm::float32_t u_pointSize;
   glm::float32_t u_kSpecular;
-  glm::vec4 u_baseColor;
+  alignas(16) glm::vec4 u_baseColor;
 };
+static_assert(offsetof(UniformsMaterial, u_enableLight) == 0, "std140 mismatch");
+static_assert(offsetof(UniformsMaterial, u_pointSize) == 12, "std140 mismatch");
+static_assert(offsetof(UniformsMaterial, u_kSpecular) == 16, "std140 mismatch");
+static_assert(offsetof(UniformsMaterial, u_baseColor) == 32, "std140 mismatch");
+static_assert(sizeof(UniformsMaterial) == 48, "std140 mismatch");
 
 struct UniformsQuadFilter {
   glm::vec2 u_screenSize;
@@ -94,6 +113,7 @@ struct UniformsIBLPrefilter {
   glm::float32_t u_roughness;
 };
 
+// Pure CPU texture asset data (backend-agnostic)
 struct TextureData {
   std::string tag;
   size_t width = 0;
@@ -104,14 +124,7 @@ struct TextureData {
   WrapMode wrapModeW = Wrap_REPEAT;
 };
 
-class MaterialObject {
- public:
-  ShadingModel shadingModel = Shading_Unknown;
-  std::shared_ptr<PipelineStates> pipelineStates;
-  std::shared_ptr<ShaderProgram> shaderProgram;
-  std::shared_ptr<ShaderResources> shaderResources;
-};
-
+// Pure CPU material asset (holds zero GPU / backend handles)
 class Material {
  public:
   static const char *shadingModelStr(ShadingModel model);
@@ -120,7 +133,35 @@ class Material {
   static const char *samplerName(MaterialTexType usage);
 
  public:
-  virtual void reset() {
+  Material() = default;
+  Material(const Material &rhs)
+      : id(UUID<Material>().get()),
+        shadingModel(rhs.shadingModel),
+        doubleSided(rhs.doubleSided),
+        alphaMode(rhs.alphaMode),
+        baseColor(rhs.baseColor),
+        pointSize(rhs.pointSize),
+        lineWidth(rhs.lineWidth),
+        textureData(rhs.textureData) {}
+  Material(Material &&rhs) noexcept = default;
+
+  Material &operator=(const Material &rhs) {
+    if (this != &rhs) {
+      id = UUID<Material>().get();
+      shadingModel = rhs.shadingModel;
+      doubleSided = rhs.doubleSided;
+      alphaMode = rhs.alphaMode;
+      baseColor = rhs.baseColor;
+      pointSize = rhs.pointSize;
+      lineWidth = rhs.lineWidth;
+      textureData = rhs.textureData;
+    }
+    return *this;
+  }
+  Material &operator=(Material &&rhs) noexcept = default;
+  ~Material() = default;
+
+  void reset() {
     shadingModel = Shading_Unknown;
     doubleSided = false;
     alphaMode = Alpha_Opaque;
@@ -130,19 +171,11 @@ class Material {
     lineWidth = 1.f;
 
     textureData.clear();
-
-    shaderDefines.clear();
-    textures.clear();
-    materialObj = nullptr;
-  }
-
-  virtual void resetStates() {
-    textures.clear();
-    shaderDefines.clear();
-    materialObj = nullptr;
   }
 
  public:
+  int id = UUID<Material>().get();
+
   ShadingModel shadingModel = Shading_Unknown;
   bool doubleSided = false;
   AlphaMode alphaMode = Alpha_Opaque;
@@ -151,23 +184,8 @@ class Material {
   float pointSize = 1.f;
   float lineWidth = 1.f;
 
-  std::unordered_map<int, TextureData> textureData;
-
-  std::set<std::string> shaderDefines;
-  std::unordered_map<int, std::shared_ptr<Texture>> textures;
-  std::shared_ptr<MaterialObject> materialObj = nullptr;
+  std::map<MaterialTexType, TextureData> textureData;
 };
 
-class SkyboxMaterial : public Material {
- public:
-  void resetStates() override {
-    Material::resetStates();
-    iblReady = false;
-  }
-
- public:
-  bool iblReady = false;
-};
-
-}
-}
+}  // namespace View
+}  // namespace SoftGL

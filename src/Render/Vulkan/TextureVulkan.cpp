@@ -5,11 +5,51 @@
  */
 
 #include "TextureVulkan.h"
-#include "Base/Timer.h"
+#include <cmath>
+#include <cstring>
 
 namespace SoftGL {
 
-TextureVulkan::TextureVulkan(VKContext &ctx, const TextureDesc &desc) : vkCtx_(ctx), glInterop_({ctx}) {
+namespace {
+
+void getBarrierStagesAndAccess(VkImageLayout layout,
+                               VkPipelineStageFlags &stage,
+                               VkAccessFlags &access) {
+  switch (layout) {
+    case VK_IMAGE_LAYOUT_UNDEFINED:
+      stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+      access = 0;
+      break;
+    case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+      stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+      access = VK_ACCESS_TRANSFER_WRITE_BIT;
+      break;
+    case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+      stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+      access = VK_ACCESS_TRANSFER_READ_BIT;
+      break;
+    case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+      stage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+      access = VK_ACCESS_SHADER_READ_BIT;
+      break;
+    case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+      stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+      access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+      break;
+    case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+      stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+      access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+      break;
+    default:
+      stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+      access = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+      break;
+  }
+}
+
+}  // namespace
+
+TextureVulkan::TextureVulkan(VKContext &ctx, const TextureDesc &desc) : vkCtx_(ctx), glInterop_(ctx) {
   device_ = ctx.device();
 
   width = desc.width;
@@ -19,22 +59,17 @@ TextureVulkan::TextureVulkan(VKContext &ctx, const TextureDesc &desc) : vkCtx_(c
   usage = desc.usage;
   useMipmaps = desc.useMipmaps;
   multiSample = desc.multiSample;
+  tag = desc.tag;
 
-  // image format
   vkFormat_ = VK::cvtImageFormat(format, usage);
-
-  // only multi sample color attachment need to be resolved
   needResolve_ = multiSample && (usage & TextureUsage_AttachmentColor);
   needMipmaps_ = useMipmaps && vkCtx_.linearBlitAvailable(vkFormat_);
-  layerCount_ = getLayerCount();
-  if (needMipmaps_) {
-    levelCount_ = static_cast<uint32_t>(std::floor(std::log2(std::max(width, height)))) + 1;
-  } else {
-    levelCount_ = 1;
-  }
-  imageAspect_ = getImageAspect();
+  layerCount_ = (type == TextureType_CUBE) ? 6 : 1;
+  levelCount_ = needMipmaps_ ? (static_cast<uint32_t>(std::floor(std::log2(std::max(width, height)))) + 1) : 1;
+  imageAspect_ = (usage & TextureUsage_AttachmentDepth) ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
 
-  // OpenGL interop
+  layouts_.assign(static_cast<size_t>(layerCount_) * levelCount_, VK_IMAGE_LAYOUT_UNDEFINED);
+
   const void *imageCreatePNext = nullptr;
   const void *memoryCreatePNext = nullptr;
   if (usage & TextureUsage_RendererOutput) {
@@ -47,90 +82,136 @@ TextureVulkan::TextureVulkan(VKContext &ctx, const TextureDesc &desc) : vkCtx_(c
   }
 
   if (needResolve_) {
-    createImage();
-    // try lazy allocation (common on mobile TBDR GPUs; silently fall back on desktop GPUs)
-    bool memoryReady = vkCtx_.createImageMemory(
-        image_, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
-        nullptr, false, false);
-    if (!memoryReady) {
-      vkCtx_.createImageMemory(image_, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    }
+    // MSAA image: use VMA (prefer lazily allocated memory when not sampled)
+    bool transient = !(usage & TextureUsage_Sampler);
+    vkCtx_.createImageVMA(image_, makeImageCreateInfo(nullptr), transient);
 
-    // resolve
-    createImageResolve(imageCreatePNext);
-    vkCtx_.createImageMemory(imageResolve_, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                             memoryCreatePNext, true, needGLInterop_);
-
+    // Resolve image: VMA for normal textures, dedicated external memory for VK-GL interop
+    VkImageCreateInfo resolveInfo = makeResolveImageCreateInfo(imageCreatePNext);
     if (needGLInterop_) {
+      vkCtx_.createImageDedicated(imageResolve_, resolveInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memoryCreatePNext);
       glInterop_.createSharedMemory(imageResolve_.memory, imageResolve_.allocationSize, true);
+    } else {
+      vkCtx_.createImageVMA(imageResolve_, resolveInfo, false);
     }
   } else {
-    createImage(imageCreatePNext);
-    vkCtx_.createImageMemory(image_, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-                             memoryCreatePNext, true, needGLInterop_);
-
+    VkImageCreateInfo imgInfo = makeImageCreateInfo(imageCreatePNext);
     if (needGLInterop_) {
+      vkCtx_.createImageDedicated(image_, imgInfo, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, memoryCreatePNext);
       glInterop_.createSharedMemory(image_.memory, image_.allocationSize, true);
+    } else {
+      vkCtx_.createImageVMA(image_, imgInfo, false);
     }
   }
 }
 
 TextureVulkan::~TextureVulkan() {
-  vkDestroySampler(device_, sampler_, nullptr);
-  vkDestroyImageView(device_, sampleView_, nullptr);
+  // Release GL-VK interop handles & GL objects before freeing underlying Vulkan memory
+  glInterop_.destroy();
 
-  image_.destroy(device_);
-  imageResolve_.destroy(device_);
+  if (sampler_ != VK_NULL_HANDLE) {
+    vkDestroySampler(device_, sampler_, nullptr);
+    sampler_ = VK_NULL_HANDLE;
+  }
+  if (sampleView_ != VK_NULL_HANDLE) {
+    vkDestroyImageView(device_, sampleView_, nullptr);
+    sampleView_ = VK_NULL_HANDLE;
+  }
 
-  readbackBuffer_.destroy(vkCtx_.allocator());
-  uploadStagingBuffer_.destroy(vkCtx_.allocator());
+  image_.destroy(device_, vkCtx_.allocator());
+  imageResolve_.destroy(device_, vkCtx_.allocator());
+}
+
+void TextureVulkan::setSamplerDesc(const SamplerDesc &sampler) {
+  if (samplerDesc_ != sampler) {
+    samplerDesc_ = sampler;
+    if (sampler_ != VK_NULL_HANDLE) {
+      vkDestroySampler(device_, sampler_, nullptr);
+      sampler_ = VK_NULL_HANDLE;
+    }
+  }
 }
 
 void TextureVulkan::initImageData() {
   if (usage & TextureUsage_Sampler) {
-    auto *cmd = vkCtx_.beginCommands();
-
-    VkImageSubresourceRange subRange{};
-    subRange.aspectMask = imageAspect_;
-    subRange.baseMipLevel = 0;
-    subRange.baseArrayLayer = 0;
-    subRange.levelCount = levelCount_;
-    subRange.layerCount = layerCount_;
-
-    transitionImageLayout(cmd->cmdBuffer, image_.image, subRange,
-                          0,
-                          VK_ACCESS_SHADER_READ_BIT,
-                          VK_IMAGE_LAYOUT_UNDEFINED,
-                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-
-    vkCtx_.endCommands(cmd);
+    vkCtx_.submitImmediate([&](VkCommandBuffer cmd) {
+      transitionLayout(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, layerCount_, 0, levelCount_);
+    });
   }
 }
 
-void TextureVulkan::dumpImage(const char *path, uint32_t layer, uint32_t level) {
-  if (multiSample) {
+VkImageLayout TextureVulkan::getLayout(uint32_t layer, uint32_t level) const {
+  return layouts_[static_cast<size_t>(layer) * levelCount_ + level];
+}
+
+void TextureVulkan::setLayout(uint32_t layer, uint32_t level, VkImageLayout layout) {
+  layouts_[static_cast<size_t>(layer) * levelCount_ + level] = layout;
+}
+
+void TextureVulkan::transitionLayout(VkCommandBuffer cmd, VkImageLayout newLayout,
+                                     uint32_t baseLayer, uint32_t layerCount,
+                                     uint32_t baseLevel, uint32_t levelCount) {
+  // Fast path: check if all subresources in range share the same current layout
+  VkImageLayout firstLayout = getLayout(baseLayer, baseLevel);
+  bool uniform = true;
+  for (uint32_t l = baseLayer; l < baseLayer + layerCount && uniform; l++) {
+    for (uint32_t m = baseLevel; m < baseLevel + levelCount; m++) {
+      if (getLayout(l, m) != firstLayout) {
+        uniform = false;
+        break;
+      }
+    }
+  }
+
+  if (uniform) {
+    if (firstLayout == newLayout) {
+      return;
+    }
+    VkImageSubresourceRange subRange{imageAspect_, baseLevel, levelCount, baseLayer, layerCount};
+    recordImageBarrier(cmd, image_.image, subRange, firstLayout, newLayout);
+    for (uint32_t l = baseLayer; l < baseLayer + layerCount; l++) {
+      for (uint32_t m = baseLevel; m < baseLevel + levelCount; m++) {
+        setLayout(l, m, newLayout);
+      }
+    }
     return;
   }
 
-  readPixels(layer, level, [&](uint8_t *buffer, uint32_t w, uint32_t h, uint32_t rowStride) -> void {
-    auto *pixels = new uint8_t[w * h * 4];
-    uint32_t rowBytes = w * getPixelByteSize();
-    for (uint32_t i = 0; i < h; i++) {
-      memcpy(pixels + i * rowBytes, buffer + i * rowStride, rowBytes);
+  for (uint32_t l = baseLayer; l < baseLayer + layerCount; l++) {
+    for (uint32_t m = baseLevel; m < baseLevel + levelCount; m++) {
+      VkImageLayout oldLayout = getLayout(l, m);
+      if (oldLayout == newLayout) {
+        continue;
+      }
+      VkImageSubresourceRange subRange{imageAspect_, m, 1, l, 1};
+      recordImageBarrier(cmd, image_.image, subRange, oldLayout, newLayout);
+      setLayout(l, m, newLayout);
     }
-
-    // convert float to rgba
-    if (format == TextureFormat_FLOAT32) {
-      ImageUtils::convertFloatImage(reinterpret_cast<RGBA *>(pixels), reinterpret_cast<float *>(pixels), w, h);
-    }
-    ImageUtils::writeImage(path, (int) w, (int) h, 4, pixels, (int) w * 4, true);
-    delete[] pixels;
-  });
+  }
 }
 
-// TODO enable cache
+void TextureVulkan::recordImageBarrier(VkCommandBuffer cmd, VkImage image,
+                                       VkImageSubresourceRange subresourceRange,
+                                       VkImageLayout oldLayout, VkImageLayout newLayout) {
+  VkPipelineStageFlags srcStage = 0, dstStage = 0;
+  VkAccessFlags srcAccess = 0, dstAccess = 0;
+  getBarrierStagesAndAccess(oldLayout, srcStage, srcAccess);
+  getBarrierStagesAndAccess(newLayout, dstStage, dstAccess);
+
+  VkImageMemoryBarrier barrier{};
+  barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+  barrier.oldLayout = oldLayout;
+  barrier.newLayout = newLayout;
+  barrier.srcAccessMask = srcAccess;
+  barrier.dstAccessMask = dstAccess;
+  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+  barrier.image = image;
+  barrier.subresourceRange = subresourceRange;
+
+  vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+}
+
 VkSampler &TextureVulkan::getSampler() {
   if (sampler_ != VK_NULL_HANDLE) {
     return sampler_;
@@ -144,7 +225,7 @@ VkSampler &TextureVulkan::getSampler() {
   samplerInfo.addressModeV = VK::cvtWrapMode(samplerDesc_.wrapT);
   samplerInfo.addressModeW = VK::cvtWrapMode(samplerDesc_.wrapR);
   samplerInfo.anisotropyEnable = VK_FALSE;
-  samplerInfo.maxAnisotropy = vkCtx_.getPhysicalDeviceProperties().limits.maxSamplerAnisotropy;
+  samplerInfo.maxAnisotropy = 1.0f;
   samplerInfo.borderColor = VK::cvtBorderColor(samplerDesc_.borderColor);
   samplerInfo.unnormalizedCoordinates = VK_FALSE;
   samplerInfo.compareEnable = VK_FALSE;
@@ -158,127 +239,81 @@ VkSampler &TextureVulkan::getSampler() {
   return sampler_;
 }
 
-void TextureVulkan::readPixels(uint32_t layer, uint32_t level,
-                               const std::function<void(uint8_t *buffer, uint32_t width, uint32_t height, uint32_t rowStride)> &func) {
+VkImageView &TextureVulkan::getSampleImageView() {
+  if (sampleView_ == VK_NULL_HANDLE) {
+    createImageView(sampleView_, needResolve_ ? imageResolve_.image : image_.image);
+  }
+  return sampleView_;
+}
+
+bool TextureVulkan::readPixels(uint32_t layer, uint32_t level, void *dst, size_t dstBytes) {
+  if (!dst) {
+    return false;
+  }
+  if (multiSample && !needResolve_) {
+    return false;
+  }
+
   uint32_t srcLayer = needResolve_ ? 0 : layer;
   uint32_t srcLevel = needResolve_ ? 0 : level;
+  if (srcLayer >= layerCount_ || srcLevel >= levelCount_) {
+    return false;
+  }
+
   uint32_t w = getLevelWidth(srcLevel);
   uint32_t h = getLevelHeight(srcLevel);
-  uint32_t rowStride = w * getPixelByteSize();
-  VkDeviceSize bufferSize = static_cast<VkDeviceSize>(rowStride) * h;
-
-  if (readbackBuffer_.buffer == VK_NULL_HANDLE || readbackBufferSize_ < bufferSize) {
-    readbackBuffer_.destroy(vkCtx_.allocator());
-    vkCtx_.createReadbackBuffer(readbackBuffer_, bufferSize);
-    readbackBufferSize_ = bufferSize;
+  VkDeviceSize bufferSize = static_cast<VkDeviceSize>(w) * h * getPixelByteSize();
+  if (dstBytes < static_cast<size_t>(bufferSize)) {
+    return false;
   }
 
   VkImage srcImage = needResolve_ ? imageResolve_.image : image_.image;
-
-  // Determine the image's current layout & stage based on its usage
-  VkImageLayout origLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-  VkAccessFlags origAccess = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-  VkPipelineStageFlags origStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-
-  if (needResolve_) {
-    origLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    origAccess = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    origStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-  } else if (usage & TextureUsage_AttachmentDepth) {
-    if (usage & TextureUsage_Sampler) {
-      origLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-      origAccess = VK_ACCESS_SHADER_READ_BIT;
-      origStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    } else {
-      origLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-      origAccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-      origStage = VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    }
-  } else if ((usage & TextureUsage_Sampler) && !(usage & TextureUsage_RendererOutput)) {
-    origLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    origAccess = VK_ACCESS_SHADER_READ_BIT;
-    origStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+  VkImageLayout origLayout = needResolve_ ? resolveLayout_ : getLayout(srcLayer, srcLevel);
+  if (origLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+    return false;
   }
 
-  auto *copyCmd = vkCtx_.beginCommands();
+  AllocatedBuffer readback{};
+  vkCtx_.createReadbackBuffer(readback, bufferSize);
 
-  VkImageSubresourceRange subRange{};
-  subRange.aspectMask = imageAspect_;
-  subRange.baseMipLevel = srcLevel;
-  subRange.baseArrayLayer = srcLayer;
-  subRange.levelCount = 1;
-  subRange.layerCount = 1;
+  VkImageSubresourceRange subRange{imageAspect_, srcLevel, 1, srcLayer, 1};
+  vkCtx_.submitImmediate([&](VkCommandBuffer cmd) {
+    recordImageBarrier(cmd, srcImage, subRange, origLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
-  transitionImageLayout(copyCmd->cmdBuffer, srcImage, subRange,
-                        origAccess,
-                        VK_ACCESS_TRANSFER_READ_BIT,
-                        origLayout,
-                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        origStage,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkBufferImageCopy copyRegion{};
+    copyRegion.imageSubresource.aspectMask = imageAspect_;
+    copyRegion.imageSubresource.mipLevel = srcLevel;
+    copyRegion.imageSubresource.baseArrayLayer = srcLayer;
+    copyRegion.imageSubresource.layerCount = 1;
+    copyRegion.imageExtent = {w, h, 1};
 
-  VkBufferImageCopy copyRegion{};
-  copyRegion.bufferOffset = 0;
-  copyRegion.bufferRowLength = 0;
-  copyRegion.bufferImageHeight = 0;
-  copyRegion.imageSubresource.aspectMask = imageAspect_;
-  copyRegion.imageSubresource.mipLevel = srcLevel;
-  copyRegion.imageSubresource.baseArrayLayer = srcLayer;
-  copyRegion.imageSubresource.layerCount = 1;
-  copyRegion.imageOffset = {0, 0, 0};
-  copyRegion.imageExtent = {w, h, 1};
+    vkCmdCopyImageToBuffer(cmd, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback.buffer, 1, &copyRegion);
+    recordImageBarrier(cmd, srcImage, subRange, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, origLayout);
+  });
 
-  vkCmdCopyImageToBuffer(copyCmd->cmdBuffer,
-                         srcImage,
-                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                         readbackBuffer_.buffer,
-                         1,
-                         &copyRegion);
-
-  transitionImageLayout(copyCmd->cmdBuffer, srcImage, subRange,
-                        VK_ACCESS_TRANSFER_READ_BIT,
-                        origAccess,
-                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        origLayout,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        origStage);
-
-  vkCtx_.endCommands(copyCmd);
-  vkCtx_.waitCommands(copyCmd);
-
-  vmaInvalidateAllocation(vkCtx_.allocator(), readbackBuffer_.allocation, 0, bufferSize);
-
-  if (func) {
-    func(reinterpret_cast<uint8_t *>(readbackBuffer_.allocInfo.pMappedData), w, h, rowStride);
-  }
+  vmaInvalidateAllocation(vkCtx_.allocator(), readback.allocation, 0, bufferSize);
+  std::memcpy(dst, readback.allocInfo.pMappedData, static_cast<size_t>(bufferSize));
+  readback.destroy(vkCtx_.allocator());
+  return true;
 }
 
-void TextureVulkan::createImage(const void *pNext) {
-  if (image_.image != VK_NULL_HANDLE) {
-    return;
-  }
-
+VkImageCreateInfo TextureVulkan::makeImageCreateInfo(const void *pNext) const {
   VkImageCreateInfo imageInfo{};
   imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
   imageInfo.pNext = pNext;
-  imageInfo.flags = 0;
   imageInfo.imageType = VK::cvtImageType(type);
   imageInfo.format = vkFormat_;
-  imageInfo.extent.width = width;
-  imageInfo.extent.height = height;
-  imageInfo.extent.depth = 1;
+  imageInfo.extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
   imageInfo.mipLevels = levelCount_;
   imageInfo.arrayLayers = layerCount_;
   imageInfo.samples = getSampleCount();
   imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
   imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-  imageInfo.usage = 0;
 
   if (type == TextureType_CUBE) {
     imageInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
   }
-
   if (usage & TextureUsage_Sampler) {
     imageInfo.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
   }
@@ -292,292 +327,163 @@ void TextureVulkan::createImage(const void *pNext) {
     imageInfo.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
   }
   if (needResolve_) {
-    imageInfo.usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    // Only mark transient if not also used as a sampled texture (VUID-VkImageCreateInfo-usage-00963)
+    if (!(usage & TextureUsage_Sampler)) {
+      imageInfo.usage |= VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    }
   } else {
     imageInfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
   }
-
-  VK_CHECK(vkCreateImage(device_, &imageInfo, nullptr, &image_.image));
+  return imageInfo;
 }
 
-void TextureVulkan::createImageResolve(const void *pNext) {
-  if (imageResolve_.image != VK_NULL_HANDLE) {
-    return;
-  }
-
+VkImageCreateInfo TextureVulkan::makeResolveImageCreateInfo(const void *pNext) const {
   VkImageCreateInfo imageInfo{};
   imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
   imageInfo.pNext = pNext;
   imageInfo.imageType = VK::cvtImageType(type);
   imageInfo.format = vkFormat_;
-  imageInfo.extent.width = width;
-  imageInfo.extent.height = height;
-  imageInfo.extent.depth = 1;
+  imageInfo.extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
   imageInfo.mipLevels = 1;
   imageInfo.arrayLayers = 1;
   imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
   imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
   imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-  imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-
+  imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
   if (usage & TextureUsage_Sampler) {
     imageInfo.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
   }
-  if (usage & TextureUsage_AttachmentColor) {
-    imageInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-  }
-
-  VK_CHECK(vkCreateImage(device_, &imageInfo, nullptr, &imageResolve_.image));
+  return imageInfo;
 }
 
-void TextureVulkan::createImageView(VkImageView &view, VkImage &image) {
-  VkImageViewCreateInfo imageViewCreateInfo{};
-  imageViewCreateInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-  imageViewCreateInfo.viewType = VK::cvtImageViewType(type);
-  imageViewCreateInfo.format = vkFormat_;
-  imageViewCreateInfo.subresourceRange = {};
-  imageViewCreateInfo.subresourceRange.aspectMask = imageAspect_;
-  imageViewCreateInfo.subresourceRange.baseMipLevel = 0;
-  imageViewCreateInfo.subresourceRange.levelCount = levelCount_;
-  imageViewCreateInfo.subresourceRange.baseArrayLayer = 0;
-  imageViewCreateInfo.subresourceRange.layerCount = layerCount_;
-  imageViewCreateInfo.image = image;
-  VK_CHECK(vkCreateImageView(device_, &imageViewCreateInfo, nullptr, &view));
+void TextureVulkan::createImageView(VkImageView &view, VkImage image) const {
+  VkImageViewCreateInfo viewInfo{};
+  viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  viewInfo.viewType = VK::cvtImageViewType(type);
+  viewInfo.format = vkFormat_;
+  viewInfo.subresourceRange = {imageAspect_, 0, levelCount_, 0, layerCount_};
+  viewInfo.image = image;
+  VK_CHECK(vkCreateImageView(device_, &viewInfo, nullptr, &view));
 }
 
 VkImageView TextureVulkan::createResolveView() {
-  VkImageView view{};
+  VkImageView view = VK_NULL_HANDLE;
   createImageView(view, imageResolve_.image);
   return view;
 }
 
 VkImageView TextureVulkan::createAttachmentView(VkImageAspectFlags aspect, uint32_t layer, uint32_t level) {
-  VkImageView view{};
-  VkImageViewCreateInfo imageViewCreateInfo{};
-  imageViewCreateInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-  imageViewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;  // force view type 2D
-  imageViewCreateInfo.format = vkFormat_;
-  imageViewCreateInfo.subresourceRange = {};
-  imageViewCreateInfo.subresourceRange.aspectMask = aspect;
-  imageViewCreateInfo.subresourceRange.baseMipLevel = level;
-  imageViewCreateInfo.subresourceRange.levelCount = 1;
-  imageViewCreateInfo.subresourceRange.baseArrayLayer = layer;
-  imageViewCreateInfo.subresourceRange.layerCount = 1;
-  imageViewCreateInfo.image = image_.image;
-  VK_CHECK(vkCreateImageView(device_, &imageViewCreateInfo, nullptr, &view));
+  VkImageView view = VK_NULL_HANDLE;
+  VkImageViewCreateInfo viewInfo{};
+  viewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+  viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+  viewInfo.format = vkFormat_;
+  viewInfo.subresourceRange = {aspect, level, 1, layer, 1};
+  viewInfo.image = image_.image;
+  VK_CHECK(vkCreateImageView(device_, &viewInfo, nullptr, &view));
   return view;
 }
 
-void TextureVulkan::generateMipmaps() {
-  auto *cmd = vkCtx_.beginCommands();
-
-  VkImageSubresourceRange subRange{};
-  subRange.aspectMask = imageAspect_;
-  subRange.baseMipLevel = 0;
-  subRange.baseArrayLayer = 0;
-  subRange.levelCount = 1;
-  subRange.layerCount = 1;
-
+void TextureVulkan::generateMipmapsCmd(VkCommandBuffer cmd) {
   for (uint32_t layer = 0; layer < layerCount_; layer++) {
-    subRange.baseArrayLayer = layer;
-
     for (uint32_t level = 1; level < levelCount_; level++) {
-      // set src level layout to transfer read
-      subRange.baseMipLevel = level - 1;
-      transitionImageLayout(cmd->cmdBuffer, image_.image, subRange,
-                            VK_ACCESS_TRANSFER_WRITE_BIT,
-                            VK_ACCESS_TRANSFER_READ_BIT,
-                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT);
+      VkImageSubresourceRange srcRange{imageAspect_, level - 1, 1, layer, 1};
+      recordImageBarrier(cmd, image_.image, srcRange,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
       VkImageBlit blit{};
-      blit.srcOffsets[0] = {0, 0, 0};
-      blit.srcOffsets[1] = {(int32_t) getLevelWidth(level - 1), (int32_t) getLevelHeight(level - 1), 1};
-      blit.srcSubresource.aspectMask = imageAspect_;
-      blit.srcSubresource.mipLevel = level - 1;
-      blit.srcSubresource.baseArrayLayer = layer;
-      blit.srcSubresource.layerCount = 1;
-      blit.dstOffsets[0] = {0, 0, 0};
-      blit.dstOffsets[1] = {(int32_t) getLevelWidth(level), (int32_t) getLevelHeight(level), 1};
-      blit.dstSubresource.aspectMask = imageAspect_;
-      blit.dstSubresource.mipLevel = level;
-      blit.dstSubresource.baseArrayLayer = layer;
-      blit.dstSubresource.layerCount = 1;
+      blit.srcOffsets[1] = {static_cast<int32_t>(getLevelWidth(level - 1)),
+                            static_cast<int32_t>(getLevelHeight(level - 1)), 1};
+      blit.srcSubresource = {imageAspect_, level - 1, layer, 1};
+      blit.dstOffsets[1] = {static_cast<int32_t>(getLevelWidth(level)),
+                            static_cast<int32_t>(getLevelHeight(level)), 1};
+      blit.dstSubresource = {imageAspect_, level, layer, 1};
 
-      vkCmdBlitImage(cmd->cmdBuffer,
+      vkCmdBlitImage(cmd,
                      image_.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                      image_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                     1, &blit,
-                     VK_FILTER_LINEAR);
+                     1, &blit, VK_FILTER_LINEAR);
 
-      // set src level layout to shader read
-      transitionImageLayout(cmd->cmdBuffer, image_.image, subRange,
-                            VK_ACCESS_TRANSFER_READ_BIT,
-                            VK_ACCESS_SHADER_READ_BIT,
-                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT,
-                            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+      recordImageBarrier(cmd, image_.image, srcRange,
+                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+      setLayout(layer, level - 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
 
-    // set last level layout to shader read
-    subRange.baseMipLevel = levelCount_ - 1;
-    transitionImageLayout(cmd->cmdBuffer, image_.image, subRange,
-                          VK_ACCESS_TRANSFER_WRITE_BIT,
-                          VK_ACCESS_SHADER_READ_BIT,
-                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                          VK_PIPELINE_STAGE_TRANSFER_BIT,
-                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    VkImageSubresourceRange lastRange{imageAspect_, levelCount_ - 1, 1, layer, 1};
+    recordImageBarrier(cmd, image_.image, lastRange,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    setLayout(layer, levelCount_ - 1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
   }
-
-  vkCtx_.endCommands(cmd);
 }
 
 void TextureVulkan::setImageData(const std::vector<std::shared_ptr<Buffer<RGBA>>> &buffers) {
-  if (format != TextureFormat_RGBA8) {
-    LOGE("setImageData error: format not match");
+  if (format != TextureFormat_RGBA8 || buffers.size() != layerCount_ || !buffers[0]) {
+    LOGE("TextureVulkan::setImageData(RGBA) invalid arguments");
+    return;
+  }
+  if (buffers[0]->getRawDataSize() != static_cast<size_t>(width) * height) {
+    LOGE("TextureVulkan::setImageData error: size not match");
     return;
   }
 
-  if (buffers.size() != layerCount_) {
-    LOGE("setImageData error: layer count not match");
-    return;
+  std::vector<const void *> ptrs;
+  ptrs.reserve(buffers.size());
+  for (const auto &buff : buffers) {
+    ptrs.push_back(buff->getRawDataPtr());
   }
-
-  auto &dataBuffer = buffers[0];
-  if (dataBuffer->getRawDataSize() != width * height) {
-    LOGE("setImageData error: size not match");
-    return;
-  }
-
-  VkDeviceSize imageSize = dataBuffer->getRawDataBytesSize();
-  std::vector<const void *> buffersPtr;
-  buffersPtr.reserve(buffers.size());
-  for (auto &buff : buffers) {
-    buffersPtr.push_back(buff->getRawDataPtr());
-  }
-
-  setImageDataInternal(buffersPtr, imageSize);
+  setImageDataInternal(ptrs, buffers[0]->getRawDataBytesSize());
 }
 
 void TextureVulkan::setImageData(const std::vector<std::shared_ptr<Buffer<float>>> &buffers) {
-  if (format != TextureFormat_FLOAT32) {
-    LOGE("setImageData error: format not match");
+  if (format != TextureFormat_FLOAT32 || buffers.size() != layerCount_ || !buffers[0]) {
+    LOGE("TextureVulkan::setImageData(float) invalid arguments");
+    return;
+  }
+  if (buffers[0]->getRawDataSize() != static_cast<size_t>(width) * height) {
+    LOGE("TextureVulkan::setImageData error: size not match");
     return;
   }
 
-  if (buffers.size() != layerCount_) {
-    LOGE("setImageData error: layer count not match");
-    return;
+  std::vector<const void *> ptrs;
+  ptrs.reserve(buffers.size());
+  for (const auto &buff : buffers) {
+    ptrs.push_back(buff->getRawDataPtr());
   }
-
-  auto &dataBuffer = buffers[0];
-  if (dataBuffer->getRawDataSize() != width * height) {
-    LOGE("setImageData error: size not match");
-    return;
-  }
-
-  VkDeviceSize imageSize = dataBuffer->getRawDataBytesSize();
-  std::vector<const void *> buffersPtr;
-  buffersPtr.reserve(buffers.size());
-  for (auto &buff : buffers) {
-    buffersPtr.push_back(buff->getRawDataPtr());
-  }
-
-  setImageDataInternal(buffersPtr, imageSize);
+  setImageDataInternal(ptrs, buffers[0]->getRawDataBytesSize());
 }
 
 void TextureVulkan::setImageDataInternal(const std::vector<const void *> &buffers, VkDeviceSize imageSize) {
-  VkDeviceSize bufferSize = imageSize * layerCount_;
-  if (uploadStagingBuffer_.buffer == VK_NULL_HANDLE) {
-    vkCtx_.createStagingBuffer(uploadStagingBuffer_, bufferSize);
-  }
+  VkDeviceSize totalSize = imageSize * layerCount_;
+  AllocatedBuffer staging{};
+  vkCtx_.createStagingBuffer(staging, totalSize);
 
-  auto *dataPtr = (uint8_t *) uploadStagingBuffer_.allocInfo.pMappedData;
-  for (auto &ptr : buffers) {
-    memcpy(dataPtr, ptr, static_cast<size_t>(imageSize));
+  auto *dataPtr = static_cast<uint8_t *>(staging.allocInfo.pMappedData);
+  for (const auto *ptr : buffers) {
+    std::memcpy(dataPtr, ptr, static_cast<size_t>(imageSize));
     dataPtr += imageSize;
   }
+  vmaFlushAllocation(vkCtx_.allocator(), staging.allocation, 0, totalSize);
 
-  auto *copyCmd = vkCtx_.beginCommands();
-
-  VkImageSubresourceRange subRange{};
-  subRange.aspectMask = imageAspect_;
-  subRange.baseMipLevel = 0;
-  subRange.baseArrayLayer = 0;
-  subRange.levelCount = levelCount_;
-  subRange.layerCount = layerCount_;
-
-  transitionImageLayout(copyCmd->cmdBuffer, image_.image, subRange,
-                        0,
-                        VK_ACCESS_TRANSFER_WRITE_BIT,
-                        VK_IMAGE_LAYOUT_UNDEFINED,
-                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT);
-
-  std::vector<VkBufferImageCopy> copyRegions;
+  std::vector<VkBufferImageCopy> copyRegions(layerCount_);
   for (uint32_t layer = 0; layer < layerCount_; layer++) {
-    VkBufferImageCopy region{};
-    region.bufferOffset = layer * imageSize;
-    region.imageSubresource.aspectMask = imageAspect_;
-    region.imageSubresource.mipLevel = 0;
-    region.imageSubresource.baseArrayLayer = layer;
-    region.imageSubresource.layerCount = 1;
-    region.imageOffset = {0, 0, 0};
-    region.imageExtent = {(uint32_t) width, (uint32_t) height, 1};
-    copyRegions.push_back(region);
+    copyRegions[layer].bufferOffset = layer * imageSize;
+    copyRegions[layer].imageSubresource = {imageAspect_, 0, layer, 1};
+    copyRegions[layer].imageExtent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1};
   }
 
-  vkCmdCopyBufferToImage(copyCmd->cmdBuffer,
-                         uploadStagingBuffer_.buffer,
-                         image_.image,
-                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         copyRegions.size(),
-                         copyRegions.data());
+  vkCtx_.submitImmediate([&](VkCommandBuffer cmd) {
+    transitionLayout(cmd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, layerCount_, 0, levelCount_);
+    vkCmdCopyBufferToImage(cmd, staging.buffer, image_.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           static_cast<uint32_t>(copyRegions.size()), copyRegions.data());
+    if (needMipmaps_) {
+      generateMipmapsCmd(cmd);
+    } else {
+      transitionLayout(cmd, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, layerCount_, 0, levelCount_);
+    }
+  });
 
-  // transitioned to VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL while generating mipmaps
-  if (!needMipmaps_) {
-    transitionImageLayout(copyCmd->cmdBuffer, image_.image, subRange,
-                          VK_ACCESS_TRANSFER_WRITE_BIT,
-                          VK_ACCESS_SHADER_READ_BIT,
-                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                          VK_PIPELINE_STAGE_TRANSFER_BIT,
-                          VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-  }
-
-  vkCtx_.endCommands(copyCmd);
-
-  if (needMipmaps_) {
-    generateMipmaps();
-  }
-}
-
-void TextureVulkan::transitionImageLayout(VkCommandBuffer commandBuffer, VkImage image,
-                                          VkImageSubresourceRange subresourceRange,
-                                          VkAccessFlags srcMask,
-                                          VkAccessFlags dstMask,
-                                          VkImageLayout oldLayout,
-                                          VkImageLayout newLayout,
-                                          VkPipelineStageFlags srcStage,
-                                          VkPipelineStageFlags dstStage) {
-  VkImageMemoryBarrier barrier{};
-  barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-  barrier.oldLayout = oldLayout;
-  barrier.newLayout = newLayout;
-  barrier.srcAccessMask = srcMask;
-  barrier.dstAccessMask = dstMask;
-  barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-  barrier.image = image;
-  barrier.subresourceRange = subresourceRange;
-
-  vkCmdPipelineBarrier(commandBuffer, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+  staging.destroy(vkCtx_.allocator());
 }
 
 }

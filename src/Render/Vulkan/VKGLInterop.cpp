@@ -38,27 +38,36 @@ const std::vector<const char *> VKGLInterop::requiredDeviceExtensions = {
 };
 
 VKGLInterop::~VKGLInterop() {
-  if (glReady_.vkRef != VK_NULL_HANDLE) {
-    vkDestroySemaphore(device_, glReady_.vkRef, nullptr);
-    glReady_.vkRef = VK_NULL_HANDLE;
+  destroy();
+}
+
+void VKGLInterop::destroy() {
+  bool hasGLObjects = (glReady_.glRef != 0 || glComplete_.glRef != 0 || sharedMemory_.glRef != 0);
+  if (hasGLObjects && glFinish) {
+    glFinish();
   }
+
+  // Delete OpenGL imported objects first before destroying underlying Vulkan objects / memory
   if (glReady_.glRef != 0 && glDeleteSemaphoresEXT) {
     GL_CHECK(glDeleteSemaphoresEXT(1, &glReady_.glRef));
     glReady_.glRef = 0;
-  }
-
-  if (glComplete_.vkRef != VK_NULL_HANDLE) {
-    vkDestroySemaphore(device_, glComplete_.vkRef, nullptr);
-    glComplete_.vkRef = VK_NULL_HANDLE;
   }
   if (glComplete_.glRef != 0 && glDeleteSemaphoresEXT) {
     GL_CHECK(glDeleteSemaphoresEXT(1, &glComplete_.glRef));
     glComplete_.glRef = 0;
   }
-
   if (sharedMemory_.glRef != 0 && glDeleteMemoryObjectsEXT) {
     GL_CHECK(glDeleteMemoryObjectsEXT(1, &sharedMemory_.glRef));
     sharedMemory_.glRef = 0;
+  }
+
+  if (glReady_.vkRef != VK_NULL_HANDLE) {
+    vkDestroySemaphore(device_, glReady_.vkRef, nullptr);
+    glReady_.vkRef = VK_NULL_HANDLE;
+  }
+  if (glComplete_.vkRef != VK_NULL_HANDLE) {
+    vkDestroySemaphore(device_, glComplete_.vkRef, nullptr);
+    glComplete_.vkRef = VK_NULL_HANDLE;
   }
 
 #ifdef PLATFORM_WINDOWS

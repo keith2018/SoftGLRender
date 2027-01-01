@@ -10,7 +10,7 @@
 
 namespace SoftGL {
 
-bool DepthTest(float &a, float &b, DepthFunction func) {
+inline bool DepthTest(float &a, float &b, DepthFunction func) {
   switch (func) {
     case DepthFunc_NEVER:     return false;
     case DepthFunc_LESS:      return a < b;

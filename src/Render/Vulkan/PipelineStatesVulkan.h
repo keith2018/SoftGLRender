@@ -7,61 +7,101 @@
 #pragma once
 
 #include <unordered_map>
-#include "Base/UUID.h"
+#include <vector>
 #include "Base/HashUtils.h"
+#include "EnumsVulkan.h"
 #include "Render/PipelineStates.h"
 #include "ShaderProgramVulkan.h"
 #include "VKContext.h"
+#include "VertexVulkan.h"
 
 namespace SoftGL {
 
 struct PipelineContainerVK {
-  VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
-  VkPipeline graphicsPipeline_ = VK_NULL_HANDLE;
+  VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+  VkPipeline graphicsPipeline = VK_NULL_HANDLE;
+};
+
+struct PipelineKeyVK {
+  int programId = -1;
+  VkRenderPass renderPass = VK_NULL_HANDLE;
+  VkSampleCountFlagBits sampleCount = VK_SAMPLE_COUNT_1_BIT;
+  bool hasColorAttachment = false;
+  size_t vertexStride = 0;
+  std::vector<VertexAttributeDesc> vertexAttrs;
+
+  bool operator==(const PipelineKeyVK &o) const {
+    return programId == o.programId &&
+           renderPass == o.renderPass &&
+           sampleCount == o.sampleCount &&
+           hasColorAttachment == o.hasColorAttachment &&
+           vertexStride == o.vertexStride &&
+           vertexAttrs == o.vertexAttrs;
+  }
+};
+
+struct PipelineKeyVKHash {
+  size_t operator()(const PipelineKeyVK &k) const {
+    size_t seed = 0;
+    HashUtils::hashCombine(seed, k.programId);
+    HashUtils::hashCombine(seed, k.renderPass);
+    HashUtils::hashCombine(seed, static_cast<uint32_t>(k.sampleCount));
+    HashUtils::hashCombine(seed, k.hasColorAttachment);
+    HashUtils::hashCombine(seed, k.vertexStride);
+    for (const auto &attr : k.vertexAttrs) {
+      HashUtils::hashCombine(seed, attr.size);
+      HashUtils::hashCombine(seed, attr.stride);
+      HashUtils::hashCombine(seed, attr.offset);
+    }
+    return seed;
+  }
 };
 
 class PipelineStatesVulkan : public PipelineStates {
  public:
   PipelineStatesVulkan(VKContext &ctx, const RenderStates &states)
-      : vkCtx_(ctx), PipelineStates(states) {
+      : PipelineStates(states), vkCtx_(ctx) {
     device_ = ctx.device();
   }
 
   ~PipelineStatesVulkan() override {
     for (auto &kv : pipelineCache_) {
-      vkDestroyPipeline(device_, kv.second.graphicsPipeline_, nullptr);
-      vkDestroyPipelineLayout(device_, kv.second.pipelineLayout_, nullptr);
+      vkDestroyPipeline(device_, kv.second.graphicsPipeline, nullptr);
+      vkDestroyPipelineLayout(device_, kv.second.pipelineLayout, nullptr);
     }
     pipelineCache_.clear();
   }
 
-  void create(VkPipelineVertexInputStateCreateInfo &vertexInputInfo,
-              ShaderProgramVulkan *program,
-              VkRenderPass &renderPass,
-              VkSampleCountFlagBits sampleCount) {
-    size_t cacheKey = getPipelineCacheKey(program, renderPass, sampleCount);
-    auto it = pipelineCache_.find(cacheKey);
+  PipelineContainerVK getOrCreate(const VertexArrayObjectVulkan &vao,
+                                  const ShaderProgramVulkan &program,
+                                  VkRenderPass renderPass,
+                                  VkSampleCountFlagBits sampleCount,
+                                  bool hasColorAttachment) {
+    PipelineKeyVK key{};
+    key.programId = program.getId();
+    key.renderPass = renderPass;
+    key.sampleCount = sampleCount;
+    key.hasColorAttachment = hasColorAttachment;
+    key.vertexStride = vao.getVertexStride();
+    key.vertexAttrs = vao.getVertexAttrs();
+
+    auto it = pipelineCache_.find(key);
     if (it != pipelineCache_.end()) {
-      currPipeline_ = it->second;
-    } else {
-      currPipeline_ = createGraphicsPipeline(vertexInputInfo, program, renderPass, sampleCount);
-      pipelineCache_[cacheKey] = currPipeline_;
+      return it->second;
     }
-  }
 
-  inline VkPipeline getGraphicsPipeline() const {
-    return currPipeline_.graphicsPipeline_;
-  }
-
-  inline VkPipelineLayout getGraphicsPipelineLayout() const {
-    return currPipeline_.pipelineLayout_;
+    PipelineContainerVK created =
+        createGraphicsPipeline(vao.getVertexInputInfo(), program, renderPass, sampleCount, hasColorAttachment);
+    pipelineCache_[key] = created;
+    return created;
   }
 
  private:
-  PipelineContainerVK createGraphicsPipeline(VkPipelineVertexInputStateCreateInfo &vertexInputInfo,
-                                             ShaderProgramVulkan *program,
-                                             VkRenderPass &renderPass,
-                                             VkSampleCountFlagBits sampleCount) {
+  PipelineContainerVK createGraphicsPipeline(const VkPipelineVertexInputStateCreateInfo &vertexInputInfo,
+                                             const ShaderProgramVulkan &program,
+                                             VkRenderPass renderPass,
+                                             VkSampleCountFlagBits sampleCount,
+                                             bool hasColorAttachment) const {
     PipelineContainerVK ret{};
 
     VkPipelineInputAssemblyStateCreateInfo inputAssembly{};
@@ -76,8 +116,6 @@ class PipelineStatesVulkan : public PipelineStates {
 
     VkPipelineRasterizationStateCreateInfo rasterizer{};
     rasterizer.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
-    rasterizer.depthClampEnable = VK_FALSE;
-    rasterizer.rasterizerDiscardEnable = VK_FALSE;
     VkPolygonMode polygonMode = VK::cvtPolygonMode(renderStates.polygonMode);
     if (polygonMode != VK_POLYGON_MODE_FILL && !vkCtx_.getPhysicalDeviceFeatures().fillModeNonSolid) {
       polygonMode = VK_POLYGON_MODE_FILL;
@@ -86,13 +124,9 @@ class PipelineStatesVulkan : public PipelineStates {
     rasterizer.lineWidth = vkCtx_.getPhysicalDeviceFeatures().wideLines ? renderStates.lineWidth : 1.0f;
     rasterizer.cullMode = renderStates.cullFace ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
     rasterizer.frontFace = VK_FRONT_FACE_CLOCKWISE;
-    rasterizer.depthBiasEnable = VK_FALSE;
 
     VkPipelineMultisampleStateCreateInfo multisampling{};
     multisampling.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    multisampling.sampleShadingEnable = VK_FALSE;
-    multisampling.alphaToCoverageEnable = VK_FALSE;
-    multisampling.alphaToOneEnable = VK_FALSE;
     multisampling.rasterizationSamples = sampleCount;
 
     VkPipelineDepthStencilStateCreateInfo depthStencil{};
@@ -100,8 +134,6 @@ class PipelineStatesVulkan : public PipelineStates {
     depthStencil.depthTestEnable = renderStates.depthTest ? VK_TRUE : VK_FALSE;
     depthStencil.depthWriteEnable = renderStates.depthMask ? VK_TRUE : VK_FALSE;
     depthStencil.depthCompareOp = VK::cvtDepthFunc(renderStates.depthFunc);
-    depthStencil.depthBoundsTestEnable = VK_FALSE;
-    depthStencil.stencilTestEnable = VK_FALSE;
 
     VkPipelineColorBlendAttachmentState colorBlendAttachment{};
     colorBlendAttachment.colorWriteMask =
@@ -116,39 +148,26 @@ class PipelineStatesVulkan : public PipelineStates {
 
     VkPipelineColorBlendStateCreateInfo colorBlending{};
     colorBlending.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    colorBlending.logicOpEnable = VK_FALSE;
-    colorBlending.logicOp = VK_LOGIC_OP_COPY;
-    colorBlending.attachmentCount = 1;
-    colorBlending.pAttachments = &colorBlendAttachment;
-    colorBlending.blendConstants[0] = 0.0f;
-    colorBlending.blendConstants[1] = 0.0f;
-    colorBlending.blendConstants[2] = 0.0f;
-    colorBlending.blendConstants[3] = 0.0f;
+    colorBlending.attachmentCount = hasColorAttachment ? 1 : 0;
+    colorBlending.pAttachments = hasColorAttachment ? &colorBlendAttachment : nullptr;
 
-    std::vector<VkDynamicState> dynamicStates = {
-        VK_DYNAMIC_STATE_VIEWPORT,
-        VK_DYNAMIC_STATE_SCISSOR,
-    };
+    VkDynamicState dynamicStates[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dynamicState{};
     dynamicState.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dynamicState.dynamicStateCount = dynamicStates.size();
-    dynamicState.pDynamicStates = dynamicStates.data();
+    dynamicState.dynamicStateCount = 2;
+    dynamicState.pDynamicStates = dynamicStates;
 
-    auto &descriptorSetLayouts = program->getDescriptorSetLayouts();
-
+    const auto &descriptorSetLayouts = program.getDescriptorSetLayouts();
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
     pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    pipelineLayoutInfo.setLayoutCount = descriptorSetLayouts.size();
+    pipelineLayoutInfo.setLayoutCount = static_cast<uint32_t>(descriptorSetLayouts.size());
     pipelineLayoutInfo.pSetLayouts = descriptorSetLayouts.data();
-    pipelineLayoutInfo.pushConstantRangeCount = 0;
+    VK_CHECK(vkCreatePipelineLayout(device_, &pipelineLayoutInfo, nullptr, &ret.pipelineLayout));
 
-    VK_CHECK(vkCreatePipelineLayout(device_, &pipelineLayoutInfo, nullptr, &ret.pipelineLayout_));
-
-    auto &shaderStages = program->getShaderStages();
-
+    const auto &shaderStages = program.getShaderStages();
     VkGraphicsPipelineCreateInfo pipelineInfo{};
     pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pipelineInfo.stageCount = shaderStages.size();
+    pipelineInfo.stageCount = static_cast<uint32_t>(shaderStages.size());
     pipelineInfo.pStages = shaderStages.data();
     pipelineInfo.pVertexInputState = &vertexInputInfo;
     pipelineInfo.pInputAssemblyState = &inputAssembly;
@@ -158,34 +177,18 @@ class PipelineStatesVulkan : public PipelineStates {
     pipelineInfo.pDepthStencilState = &depthStencil;
     pipelineInfo.pColorBlendState = &colorBlending;
     pipelineInfo.pDynamicState = &dynamicState;
-    pipelineInfo.layout = ret.pipelineLayout_;
+    pipelineInfo.layout = ret.pipelineLayout;
     pipelineInfo.renderPass = renderPass;
     pipelineInfo.subpass = 0;
-    pipelineInfo.basePipelineHandle = VK_NULL_HANDLE;
 
-    VK_CHECK(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &ret.graphicsPipeline_));
-
+    VK_CHECK(vkCreateGraphicsPipelines(device_, VK_NULL_HANDLE, 1, &pipelineInfo, nullptr, &ret.graphicsPipeline));
     return ret;
-  }
-
-  static size_t getPipelineCacheKey(ShaderProgramVulkan *program,
-                                    VkRenderPass &renderPass,
-                                    VkSampleCountFlagBits sampleCount) {
-    size_t seed = 0;
-
-    HashUtils::hashCombine(seed, (void *) program);
-    HashUtils::hashCombine(seed, (void *) renderPass);
-    HashUtils::hashCombine(seed, (uint32_t) sampleCount);
-
-    return seed;
   }
 
  private:
   VKContext &vkCtx_;
   VkDevice device_ = VK_NULL_HANDLE;
-
-  PipelineContainerVK currPipeline_{};
-  std::unordered_map<size_t, PipelineContainerVK> pipelineCache_;
+  std::unordered_map<PipelineKeyVK, PipelineContainerVK, PipelineKeyVKHash> pipelineCache_;
 };
 
 }

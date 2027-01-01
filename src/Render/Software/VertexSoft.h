@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstring>
 #include "Base/UUID.h"
 #include "Render/Vertex.h"
 
@@ -14,20 +15,28 @@ namespace SoftGL {
 class VertexArrayObjectSoft : public VertexArrayObject {
  public:
   explicit VertexArrayObjectSoft(const VertexArray &vertexArray) {
-    // init vertexes
+    if (!vertexArray.vertexesBuffer || !vertexArray.indexBuffer || vertexArray.vertexesDesc.empty()) {
+      return;
+    }
+
     vertexStride = vertexArray.vertexesDesc[0].stride;
+    if (vertexStride == 0) {
+      return;
+    }
     vertexCnt = vertexArray.vertexesBufferLength / vertexStride;
     vertexes.resize(vertexCnt * vertexStride);
-    memcpy(vertexes.data(), vertexArray.vertexesBuffer, vertexArray.vertexesBufferLength);
+    std::memcpy(vertexes.data(), vertexArray.vertexesBuffer, vertexes.size());
 
-    // init indices
     indicesCnt = vertexArray.indexBufferLength / sizeof(int32_t);
     indices.resize(indicesCnt);
-    memcpy(indices.data(), vertexArray.indexBuffer, vertexArray.indexBufferLength);
+    std::memcpy(indices.data(), vertexArray.indexBuffer, indicesCnt * sizeof(int32_t));
   }
 
-  void updateVertexData(void *data, size_t length) override {
-    memcpy(vertexes.data(), data, std::min(length, vertexes.size()));
+  void updateVertexData(const void *data, size_t length) override {
+    if (!data || vertexes.empty()) {
+      return;
+    }
+    std::memcpy(vertexes.data(), data, std::min(length, vertexes.size()));
   }
 
   int getId() const override {

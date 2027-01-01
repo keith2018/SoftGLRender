@@ -67,6 +67,8 @@ class VKGLInterop {
   }
   ~VKGLInterop();
 
+  void destroy();
+
   static inline const void *getExtImageCreateInfo() { return &extMemoryImageCreateInfo_; }
   static inline const void *getExtMemoryAllocateInfo() { return &exportMemoryAllocateInfo_; }
 

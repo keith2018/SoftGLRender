@@ -59,8 +59,18 @@ class ReflectionTraverser : public glslang::TIntermTraverser {
   std::unordered_map<std::string, ShaderUniformDesc> &uniformsDesc;
 };
 
+namespace {
+
+struct GlslangProcessGuard {
+  GlslangProcessGuard() { glslang::InitializeProcess(); }
+  ~GlslangProcessGuard() { glslang::FinalizeProcess(); }
+};
+
+}  // namespace
+
 static ShaderCompilerResult compileShaderInternal(EShLanguage stage, const char *shaderSource) {
   FUNCTION_TIMED("SpvCompiler::compileShaderInternal");
+  static GlslangProcessGuard glslangGuard;
 #ifdef DEBUG
   bool debug = true;
 #else
@@ -69,7 +79,6 @@ static ShaderCompilerResult compileShaderInternal(EShLanguage stage, const char 
 
   ShaderCompilerResult compilerResult;
 
-  glslang::InitializeProcess();
   auto messages = (EShMessages) (EShMsgSpvRules | EShMsgVulkanRules | EShMsgDefault);
 
   glslang::TProgram program;
@@ -123,7 +132,6 @@ static ShaderCompilerResult compileShaderInternal(EShLanguage stage, const char 
   }
 
   glslang::GlslangToSpv(*program.getIntermediate((EShLanguage) stage), compilerResult.spvCodes, &logger, &spvOptions);
-  glslang::FinalizeProcess();
 
   return compilerResult;
 }

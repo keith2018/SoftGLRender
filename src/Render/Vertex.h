@@ -6,23 +6,28 @@
 
 #pragma once
 
-#include <vector>
 #include <memory>
+#include <vector>
 #include "Base/GLMInc.h"
 
 namespace SoftGL {
 
 class VertexArrayObject {
  public:
+  virtual ~VertexArrayObject() = default;
   virtual int getId() const = 0;
-  virtual void updateVertexData(void *data, size_t length) = 0;
+  virtual void updateVertexData(const void *data, size_t length) = 0;
 };
 
-// only support float type attributes
+// Currently supports float attributes (1..4 components)
 struct VertexAttributeDesc {
-  size_t size;
-  size_t stride;
-  size_t offset;
+  size_t size = 0;
+  size_t stride = 0;
+  size_t offset = 0;
+
+  bool operator==(const VertexAttributeDesc &rhs) const {
+    return size == rhs.size && stride == rhs.stride && offset == rhs.offset;
+  }
 };
 
 struct VertexArray {

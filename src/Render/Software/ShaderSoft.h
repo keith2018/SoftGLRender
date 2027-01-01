@@ -49,6 +49,7 @@ struct ShaderBuiltin {
 
 class ShaderSoft {
  public:
+  virtual ~ShaderSoft() = default;
   virtual void shaderMain() = 0;
 
   // Optional 2x2 quad-wide fragment shading entry point for SIMD texture sampling.
