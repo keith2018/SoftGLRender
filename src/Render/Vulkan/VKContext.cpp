@@ -105,6 +105,9 @@ UniformSlice UniformArena::allocate(VmaAllocator allocator, VkDeviceSize size, V
       VmaAllocationCreateInfo allocInfo{};
       allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
       allocInfo.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+      // VMA CPU_TO_GPU only requires HOST_VISIBLE. MoltenVK can pick a DEVICE_LOCAL
+      // host-visible type that is not HOST_COHERENT, so uniform writes must be flushed.
+      allocInfo.requiredFlags = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
       VK_CHECK(vmaCreateBuffer(allocator, &bufferInfo, &allocInfo, &chunk.buffer, &chunk.allocation, &chunk.allocInfo));
       chunk.size = chunkSize;
@@ -119,6 +122,7 @@ UniformSlice UniformArena::allocate(VmaAllocator allocator, VkDeviceSize size, V
 
   UniformSlice slice{};
   slice.buffer = chunk.buffer;
+  slice.allocation = chunk.allocation;
   slice.offset = alignedOffset;
   slice.range = size;
   slice.mapped = static_cast<uint8_t *>(chunk.allocInfo.pMappedData) + alignedOffset;
@@ -475,7 +479,7 @@ bool VKContext::createInstance() {
   if (extensionsExist(glInteropExt, instanceExtensions_)) {
     extensions.insert(extensions.end(), glInteropExt.begin(), glInteropExt.end());
   } else {
-    LOGE("VKGLInterop required instance extensions not found");
+    LOGD("VKGLInterop optional instance extensions not found");
     VKGLInterop::setVkExtensionsAvailable(false);
   }
   createInfo.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
@@ -611,7 +615,7 @@ bool VKContext::createLogicalDevice() {
   if (extensionsExist(glInteropExt, deviceExtensions_)) {
     extensions.insert(extensions.end(), glInteropExt.begin(), glInteropExt.end());
   } else {
-    LOGE("VKGLInterop required device extensions not found");
+    LOGD("VKGLInterop optional device extensions not found");
     VKGLInterop::setVkExtensionsAvailable(false);
   }
   createInfo.enabledExtensionCount = static_cast<uint32_t>(extensions.size());

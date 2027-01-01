@@ -70,6 +70,7 @@ struct AllocatedBuffer {
 
 struct UniformSlice {
   VkBuffer buffer = VK_NULL_HANDLE;
+  VmaAllocation allocation = VK_NULL_HANDLE;
   VkDeviceSize offset = 0;
   VkDeviceSize range = 0;
   void *mapped = nullptr;

@@ -39,6 +39,7 @@ class UniformBlockVulkan : public UniformBlock {
 
     UniformSlice slice = vkCtx_.allocateUniform(data_.size());
     std::memcpy(slice.mapped, data_.data(), data_.size());
+    vmaFlushAllocation(vkCtx_.allocator(), slice.allocation, slice.offset, slice.range);
 
     VkDescriptorBufferInfo bufInfo{};
     bufInfo.buffer = slice.buffer;
