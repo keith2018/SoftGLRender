@@ -4,6 +4,7 @@
  *
  */
 
+#include <cstdint>
 #include "Environment.h"
 #include "Base/FileUtils.h"
 #include "Base/HashUtils.h"

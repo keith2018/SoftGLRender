@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include "Base/Geometry.h"
 #include "Base/ThreadPool.h"
 #include "Render/Renderer.h"

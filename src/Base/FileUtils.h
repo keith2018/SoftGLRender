@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <fstream>
 #include "Logger.h"
 #include "Platform.h"

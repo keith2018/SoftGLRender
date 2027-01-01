@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include "Render/Software/ShaderProgramSoft.h"
 
 namespace SoftGL {

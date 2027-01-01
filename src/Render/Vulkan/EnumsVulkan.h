@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include "Render/Texture.h"
 #include "Render/PipelineStates.h"
 #include "VulkanUtils.h"

@@ -4,6 +4,7 @@
  *
  */
 
+#include <cstdint>
 #include "RendererSoft.h"
 #include <algorithm>
 #include <cmath>

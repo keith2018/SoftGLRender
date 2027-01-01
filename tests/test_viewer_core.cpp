@@ -2,6 +2,7 @@
  * SoftGLRender Unit Tests - Viewer Core (Camera, OrbitController, Material, MeshData, ModelLoader)
  */
 
+#include <cstdint>
 #include <gtest/gtest.h>
 
 #include <cmath>

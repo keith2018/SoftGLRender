@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <algorithm>
 #include <deque>
 #include <unordered_map>

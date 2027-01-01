@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <cstring>
 #include "Base/UUID.h"
 #include "Render/Vertex.h"

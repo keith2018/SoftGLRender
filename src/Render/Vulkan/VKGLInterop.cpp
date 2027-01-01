@@ -4,6 +4,7 @@
  *
  */
 
+#include <cstdint>
 #include "VKGLInterop.h"
 #include <cstring>
 #include "Base/Logger.h"

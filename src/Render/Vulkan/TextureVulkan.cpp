@@ -4,6 +4,7 @@
  *
  */
 
+#include <cstdint>
 #include "TextureVulkan.h"
 #include <cmath>
 #include <cstring>

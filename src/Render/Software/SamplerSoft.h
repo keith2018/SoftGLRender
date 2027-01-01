@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <cmath>
 #include "Base/SIMD.h"
 #include "TextureSoft.h"

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <cassert>
 #include <glad/glad.h>
 #include "Render/OpenGL/EnumsOpenGL.h"

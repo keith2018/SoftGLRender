@@ -4,6 +4,7 @@
  *
  */
 
+#include <cstdint>
 #include "RendererVulkan.h"
 #include <algorithm>
 #include "Base/Logger.h"

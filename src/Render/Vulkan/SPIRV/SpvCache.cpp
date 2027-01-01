@@ -4,6 +4,7 @@
  *
  */
 
+#include <cstdint>
 #include "SpvCache.h"
 #include "SpvCompiler.h"
 #include "json11.hpp"

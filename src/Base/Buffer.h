@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include "GLMInc.h"
 #include "MemoryUtils.h"
 

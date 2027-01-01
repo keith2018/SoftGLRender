@@ -4,6 +4,7 @@
  *
  */
 
+#include <cstdint>
 #include "VKContext.h"
 #include <algorithm>
 #include <cstring>

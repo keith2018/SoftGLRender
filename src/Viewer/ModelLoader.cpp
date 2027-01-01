@@ -4,6 +4,7 @@
  *
  */
 
+#include <cstdint>
 #include "ModelLoader.h"
 
 #include <algorithm>

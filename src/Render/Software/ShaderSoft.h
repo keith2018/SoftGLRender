@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include "SamplerSoft.h"
 
 namespace SoftGL {
