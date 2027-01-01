@@ -5,12 +5,77 @@
  */
 
 #include "GLSLUtils.h"
+#include <sstream>
 #include <vector>
-#include <regex>
 #include "Base/FileUtils.h"
 #include "Render/OpenGL/OpenGLUtils.h"
 
 namespace SoftGL {
+
+namespace {
+
+std::string trimLeft(const std::string &s) {
+  size_t i = 0;
+  while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) {
+    i++;
+  }
+  return s.substr(i);
+}
+
+// Convert Vulkan-style GLSL 450 layout qualifiers on a single line into OpenGL 330 core compatible syntax:
+//   - "layout (location = N) out ..."   -> "out ..."   (VS & FS)
+//   - "layout (location = N) in ..."    -> "in ..."    (FS only; VS keeps attribute locations)
+//   - "layout (binding = N, std140) uniform ..." -> "layout (std140) uniform ..."
+//   - "layout (binding = N) uniform ..."         -> "uniform ..."
+std::string preprocessLineForGL330(const std::string &line, bool isFragment) {
+  std::string trimmed = trimLeft(line);
+  if (trimmed.compare(0, 6, "layout") != 0) {
+    return line;
+  }
+
+  size_t lparen = trimmed.find('(');
+  size_t rparen = (lparen != std::string::npos) ? trimmed.find(')', lparen + 1) : std::string::npos;
+  if (lparen == std::string::npos || rparen == std::string::npos) {
+    return line;
+  }
+
+  std::string qualifiers = trimmed.substr(lparen + 1, rparen - lparen - 1);
+  std::string rest = trimLeft(trimmed.substr(rparen + 1));
+
+  if (rest.compare(0, 7, "uniform") == 0 && (rest.size() == 7 || rest[7] == ' ' || rest[7] == '\t')) {
+    if (qualifiers.find("std140") != std::string::npos) {
+      return "layout (std140) " + rest;
+    }
+    if (qualifiers.find("binding") != std::string::npos) {
+      return rest;
+    }
+  } else if (rest.compare(0, 3, "out") == 0 && (rest.size() == 3 || rest[3] == ' ' || rest[3] == '\t')) {
+    if (qualifiers.find("location") != std::string::npos) {
+      return rest;
+    }
+  } else if (isFragment && rest.compare(0, 2, "in") == 0 && (rest.size() == 2 || rest[2] == ' ' || rest[2] == '\t')) {
+    if (qualifiers.find("location") != std::string::npos) {
+      return rest;
+    }
+  }
+
+  return line;
+}
+
+std::string preprocessSourceForGL330(const std::string &source, bool isFragment) {
+  std::istringstream iss(source);
+  std::ostringstream oss;
+  std::string line;
+  while (std::getline(iss, line)) {
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
+    oss << preprocessLineForGL330(line, isFragment) << '\n';
+  }
+  return oss.str();
+}
+
+}  // namespace
 
 void ShaderGLSL::setHeader(const std::string &header) {
   header_ = header;
@@ -30,11 +95,12 @@ bool ShaderGLSL::loadSource(const std::string &source) {
   }
   if (shaderStr.empty()) {
     LOGE("ShaderGLSL::loadSource failed: empty source");
+    destroy();
     return false;
   }
 
   const char *shaderStrPtr = shaderStr.c_str();
-  auto length = (GLint) shaderStr.length();
+  auto length = static_cast<GLint>(shaderStr.length());
   GL_CHECK(glShaderSource(id_, 1, &shaderStrPtr, &length));
   GL_CHECK(glCompileShader(id_));
 
@@ -43,9 +109,9 @@ bool ShaderGLSL::loadSource(const std::string &source) {
   if (isCompiled == GL_FALSE) {
     GLint maxLength = 0;
     GL_CHECK(glGetShaderiv(id_, GL_INFO_LOG_LENGTH, &maxLength));
-    std::vector<GLchar> infoLog(maxLength);
-    GL_CHECK(glGetShaderInfoLog(id_, maxLength, &maxLength, &infoLog[0]));
-    LOGE("compile shader failed: %s", &infoLog[0]);
+    std::vector<GLchar> infoLog(static_cast<size_t>(std::max(1, maxLength)));
+    GL_CHECK(glGetShaderInfoLog(id_, maxLength, &maxLength, infoLog.data()));
+    LOGE("compile shader failed: %s", infoLog.data());
 
     destroy();
     return false;
@@ -56,11 +122,10 @@ bool ShaderGLSL::loadSource(const std::string &source) {
 
 bool ShaderGLSL::loadFile(const std::string &path) {
   std::string source = FileUtils::readText(path);
-  if (source.length() <= 0) {
-    LOGE("read shader source failed");
+  if (source.empty()) {
+    LOGE("read shader source failed: %s", path.c_str());
     return false;
   }
-
   return loadSource(source);
 }
 
@@ -72,29 +137,11 @@ void ShaderGLSL::destroy() {
 }
 
 std::string ShaderGLSL::compatibleVertexPreprocess(const std::string &source) {
-  std::regex outLocationRegex(R"(layout\s*\(\s*location\s*=\s*\d+\s*\)\s*out\s*)");
-  std::regex std140Regex(R"(layout\s*\(.*std140.*\)\s*uniform\s*)");
-  std::regex uniformBindingRegex(R"(layout\s*\(.*binding\s*=.*\)\s*uniform\s*)");
-
-  std::string result = std::regex_replace(source, outLocationRegex, "out ");
-  result = std::regex_replace(result, std140Regex, "layout (std140) uniform ");
-  result = std::regex_replace(result, uniformBindingRegex, "uniform ");
-
-  return result;
+  return preprocessSourceForGL330(source, false);
 }
 
 std::string ShaderGLSL::compatibleFragmentPreprocess(const std::string &source) {
-  std::regex inLocationRegex(R"(layout\s*\(\s*location\s*=\s*\d+\s*\)\s*in\s*)");
-  std::regex outLocationRegex(R"(layout\s*\(\s*location\s*=\s*\d+\s*\)\s*out\s*)");
-  std::regex std140Regex(R"(layout\s*\(.*std140.*\)\s*uniform\s*)");
-  std::regex uniformBindingRegex(R"(layout\s*\(.*binding\s*=.*\)\s*uniform\s*)");
-
-  std::string result = std::regex_replace(source, inLocationRegex, "in ");
-  result = std::regex_replace(result, outLocationRegex, "out ");
-  result = std::regex_replace(result, std140Regex, "layout (std140) uniform ");
-  result = std::regex_replace(result, uniformBindingRegex, "uniform ");
-
-  return result;
+  return preprocessSourceForGL330(source, true);
 }
 
 void ProgramGLSL::addDefine(const std::string &def) {
@@ -112,14 +159,13 @@ bool ProgramGLSL::loadShader(ShaderGLSL &vs, ShaderGLSL &fs) {
   GL_CHECK(glValidateProgram(id_));
 
   GLint isLinked = 0;
-  GL_CHECK(glGetProgramiv(id_, GL_LINK_STATUS, (int *) &isLinked));
+  GL_CHECK(glGetProgramiv(id_, GL_LINK_STATUS, &isLinked));
   if (isLinked == GL_FALSE) {
     GLint maxLength = 0;
     GL_CHECK(glGetProgramiv(id_, GL_INFO_LOG_LENGTH, &maxLength));
-
-    std::vector<GLchar> infoLog(maxLength);
-    GL_CHECK(glGetProgramInfoLog(id_, maxLength, &maxLength, &infoLog[0]));
-    LOGE("link program failed: %s", &infoLog[0]);
+    std::vector<GLchar> infoLog(static_cast<size_t>(std::max(1, maxLength)));
+    GL_CHECK(glGetProgramInfoLog(id_, maxLength, &maxLength, infoLog.data()));
+    LOGE("link program failed: %s", infoLog.data());
 
     destroy();
     return false;
@@ -139,12 +185,10 @@ bool ProgramGLSL::loadSource(const std::string &vsSource, const std::string &fsS
     LOGE("load vertex shader source failed");
     return false;
   }
-
   if (!fs.loadSource(fsSource)) {
     LOGE("load fragment shader source failed");
     return false;
   }
-
   return loadShader(vs, fs);
 }
 
@@ -159,12 +203,10 @@ bool ProgramGLSL::loadFile(const std::string &vsPath, const std::string &fsPath)
     LOGE("load vertex shader file failed: %s", vsPath.c_str());
     return false;
   }
-
   if (!fs.loadFile(fsPath)) {
     LOGE("load fragment shader file failed: %s", fsPath.c_str());
     return false;
   }
-
   return loadShader(vs, fs);
 }
 

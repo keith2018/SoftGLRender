@@ -8,6 +8,13 @@
 
 #include "Base/Geometry.h"
 
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
+
 namespace SoftGL {
 namespace View {
 

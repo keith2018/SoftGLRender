@@ -6,14 +6,14 @@
 
 #pragma once
 
-#include <unordered_map>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 #include <assimp/scene.h>
 
 #include "Base/Buffer.h"
-#include "Model.h"
 #include "Config.h"
-#include "ConfigPanel.h"
+#include "Model.h"
 
 namespace SoftGL {
 namespace View {
@@ -26,6 +26,7 @@ class ModelLoader {
   bool loadSkybox(const std::string &filepath);
 
   inline DemoScene &getScene() { return scene_; }
+  inline const DemoScene &getScene() const { return scene_; }
 
   inline size_t getModelPrimitiveCnt() const {
     if (scene_.model) {
@@ -34,31 +35,24 @@ class ModelLoader {
     return 0;
   }
 
-  inline void resetAllModelStates() {
-    for (auto &kv : modelCache_) {
-      kv.second->resetStates();
-    }
-
-    for (auto &kv : skyboxMaterialCache_) {
-      kv.second->resetStates();
-    }
-  }
-
-  static void loadCubeMesh(ModelVertexes &mesh);
+  static void loadCubeMesh(MeshData &mesh);
 
  private:
   void loadWorldAxis();
   void loadLights();
   void loadFloor();
 
-  bool processNode(const aiNode *ai_node, const aiScene *ai_scene, ModelNode &outNode, glm::mat4 &transform);
-  bool processMesh(const aiMesh *ai_mesh, const aiScene *ai_scene, ModelMesh &outMesh);
-  void processMaterial(const aiMaterial *ai_material, aiTextureType textureType, Material &material);
+  std::shared_ptr<Material> buildMaterial(const aiMaterial *ai_material, const std::string &resDir);
+  bool processNode(const aiNode *ai_node, const aiScene *ai_scene, Model &outModel,
+                   ModelNode &outNode, const glm::mat4 &parentTransform);
+  bool processMesh(const aiMesh *ai_mesh, const Model &model, MeshData &outMesh);
+  void processMaterialTextures(const aiMaterial *ai_material, aiTextureType textureType,
+                               const std::string &resDir, Material &material);
 
   static glm::mat4 convertMatrix(const aiMatrix4x4 &m);
   static BoundingBox convertBoundingBox(const aiAABB &aabb);
   static WrapMode convertTexWrapMode(const aiTextureMapMode &mode);
-  static glm::mat4 adjustModelCenter(BoundingBox &bounds);
+  static glm::mat4 adjustModelCenter(const BoundingBox &bounds);
 
   void preloadTextureFiles(const aiScene *scene, const std::string &resDir);
   std::shared_ptr<Buffer<RGBA>> loadTextureFile(const std::string &path);
@@ -69,11 +63,11 @@ class ModelLoader {
   DemoScene scene_;
   std::unordered_map<std::string, std::shared_ptr<Model>> modelCache_;
   std::unordered_map<std::string, std::shared_ptr<Buffer<RGBA>>> textureDataCache_;
-  std::unordered_map<std::string, std::shared_ptr<SkyboxMaterial>> skyboxMaterialCache_;
+  std::unordered_map<std::string, std::shared_ptr<Material>> skyboxMaterialCache_;
 
   std::mutex modelLoadMutex_;
   std::mutex texCacheMutex_;
 };
 
-}
-}
+}  // namespace View
+}  // namespace SoftGL

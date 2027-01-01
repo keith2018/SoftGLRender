@@ -6,9 +6,8 @@
 
 #include "Viewer.h"
 #include <algorithm>
+#include <cstdint>
 #include "Base/Logger.h"
-#include "Base/HashUtils.h"
-#include "Environment.h"
 
 namespace SoftGL {
 namespace View {
@@ -17,6 +16,16 @@ namespace View {
 #define SHADOW_MAP_HEIGHT 512
 
 #define CREATE_UNIFORM_BLOCK(name) renderer_->createUniformBlock(#name, sizeof(name))
+
+Viewer::~Viewer() {
+  // Base destructor guarantees cleanup even if caller forgot to call destroy()
+  cleanup();
+  cameraDepth_ = nullptr;
+  if (renderer_) {
+    renderer_->destroy();
+    renderer_ = nullptr;
+  }
+}
 
 bool Viewer::create(int width, int height, int outTexId) {
   cleanup();
@@ -32,9 +41,8 @@ bool Viewer::create(int width, int height, int outTexId) {
   if (!cameraDepth_) {
     cameraDepth_ = std::make_shared<Camera>();
     cameraDepth_->setPerspective(glm::radians(CAMERA_FOV),
-                                 (float) SHADOW_MAP_WIDTH / (float) SHADOW_MAP_HEIGHT,
+                                 static_cast<float>(SHADOW_MAP_WIDTH) / static_cast<float>(SHADOW_MAP_HEIGHT),
                                  CAMERA_NEAR, CAMERA_FAR);
-
   }
 
   // create renderer
@@ -54,22 +62,49 @@ bool Viewer::create(int width, int height, int outTexId) {
   shadowPlaceholder_ = createTexture2DDefault(1, 1, TextureFormat_FLOAT32, TextureUsage_Sampler);
   iblPlaceholder_ = createTextureCubeDefault(1, 1, TextureUsage_Sampler);
 
+  cachedMipmaps_ = config_.mipmaps;
   return true;
 }
 
+void Viewer::resize(int width, int height) {
+  if (width <= 0 || height <= 0 || (width == width_ && height == height_)) {
+    return;
+  }
+  onBeforeRecreateMainTargets();
+  width_ = width;
+  height_ = height;
+
+  fboMain_ = nullptr;
+  texColorMain_ = nullptr;
+  texDepthMain_ = nullptr;
+  fxaaFilter_ = nullptr;
+  texColorFxaa_ = nullptr;
+}
+
 void Viewer::destroy() {
+  onBeforeRecreateMainTargets();
   cleanup();
   cameraDepth_ = nullptr;
   if (renderer_) {
     renderer_->destroy();
+    renderer_ = nullptr;
   }
-  renderer_ = nullptr;
+}
+
+void Viewer::onBeforeRecreateMainTargets() {
+  waitRenderIdle();
 }
 
 void Viewer::cleanup() {
   if (renderer_) {
     renderer_->waitIdle();
   }
+
+  skyboxGpu_.clear();
+  modelGpu_.clear();
+  staticGpu_.clear();
+  activeModelId_ = -1;
+
   fboMain_ = nullptr;
   texColorMain_ = nullptr;
   texDepthMain_ = nullptr;
@@ -88,6 +123,8 @@ void Viewer::cleanup() {
 }
 
 void Viewer::resetReverseZ() {
+  waitRenderIdle();
+  fboShadow_ = nullptr;
   texDepthShadow_ = nullptr;
 }
 
@@ -97,30 +134,79 @@ void Viewer::waitRenderIdle() {
   }
 }
 
+ViewerGpuCacheStats Viewer::getGpuCacheStats() const {
+  ViewerGpuCacheStats stats{};
+  stats.modelVaoCount = modelGpu_.vaos.size();
+  stats.modelTextureCount = modelGpu_.textures.size();
+  stats.modelMaterialCount = modelGpu_.materials.size();
+  stats.staticVaoCount = staticGpu_.vaos.size();
+  stats.staticMaterialCount = staticGpu_.materials.size();
+  stats.programCount = programCache_.size();
+  stats.pipelineCount = pipelineCache_.size();
+  stats.hasFxaaResources = (texColorFxaa_ != nullptr || fxaaFilter_ != nullptr);
+  stats.hasSkyboxEnv = (skyboxGpu_.texEnv != nullptr);
+  stats.hasIblResources = (skyboxGpu_.texIrradiance != nullptr && skyboxGpu_.texPrefilter != nullptr);
+  return stats;
+}
+
+void Viewer::configRenderer() {
+  if (renderer_ && !renderer_->caps().reverseZ) {
+    config_.reverseZ = false;
+  }
+  if (camera_) {
+    camera_->setReverseZ(config_.reverseZ);
+  }
+  if (cameraDepth_) {
+    cameraDepth_->setReverseZ(config_.reverseZ);
+  }
+}
+
+void Viewer::syncAssetCaches() {
+  // Evict old model GPU cache when switching models or toggling mipmaps
+  int curModelId = scene_->model ? scene_->model->id : -1;
+  bool mipmapsChanged = (config_.mipmaps != cachedMipmaps_);
+  if (curModelId != activeModelId_ || mipmapsChanged) {
+    renderer_->waitIdle();
+    modelGpu_.clear();
+    if (mipmapsChanged) {
+      staticGpu_.materials.clear();
+      staticGpu_.textures.clear();
+    }
+    activeModelId_ = curModelId;
+    cachedMipmaps_ = config_.mipmaps;
+  }
+
+  // Evict old skybox & IBL GPU textures when switching skyboxes
+  int curSkyboxMatId = scene_->skybox.material ? scene_->skybox.material->id : -1;
+  if (curSkyboxMatId != skyboxGpu_.materialId) {
+    renderer_->waitIdle();
+    skyboxGpu_.clear();
+    skyboxGpu_.materialId = curSkyboxMatId;
+  }
+}
+
 void Viewer::drawFrame(DemoScene &scene) {
   if (!renderer_) {
     return;
   }
 
   scene_ = &scene;
+  syncAssetCaches();
 
-  // setup framebuffer
+  // Setup GPU resources before recording frame commands
   setupMainBuffers();
   setupShadowMapBuffers();
-
-  // init skybox textures & ibl
   initSkyboxIBL();
-
-  // setup model materials
   setupScene();
-
-  // draw shadow map
-  drawShadowMap();
-
-  // setup fxaa
   processFXAASetup();
 
-  // main pass
+  // Record & submit frame render passes
+  renderer_->beginFrame();
+
+  // Shadow pass
+  drawShadowMap();
+
+  // Main pass
   ClearStates clearStates{};
   clearStates.colorFlag = true;
   clearStates.depthFlag = config_.depthTest;
@@ -129,46 +215,44 @@ void Viewer::drawFrame(DemoScene &scene) {
 
   renderer_->beginRenderPass(fboMain_, clearStates);
   renderer_->setViewPort(0, 0, width_, height_);
-
-  // draw scene
   drawScene(false);
-
-  // end main pass
   renderer_->endRenderPass();
 
-  // draw fxaa
+  // Post-process pass (FXAA)
   processFXAADraw();
+
+  renderer_->endFrame();
 }
 
 void Viewer::drawShadowMap() {
-  if (!config_.shadowMap) {
+  if (!config_.shadowMap || !fboShadow_) {
     return;
   }
 
-  // shadow pass
   ClearStates clearDepth{};
   clearDepth.depthFlag = true;
   clearDepth.clearDepth = config_.reverseZ ? 0.f : 1.f;
   renderer_->beginRenderPass(fboShadow_, clearDepth);
   renderer_->setViewPort(0, 0, SHADOW_MAP_WIDTH, SHADOW_MAP_HEIGHT);
 
-  // set camera
   cameraDepth_->lookAt(config_.pointLightPosition, glm::vec3(0), glm::vec3(0, 1, 0));
   cameraDepth_->update();
   camera_ = cameraDepth_.get();
 
-  // draw scene
   drawScene(true);
 
-  // end shadow pass
   renderer_->endRenderPass();
-
-  // set back to main camera
   camera_ = &cameraMain_;
 }
 
 void Viewer::processFXAASetup() {
   if (config_.aaType != AAType_FXAA) {
+    // Release FXAA GPU resources promptly when FXAA is turned off
+    if (texColorFxaa_ || fxaaFilter_) {
+      renderer_->waitIdle();
+      fxaaFilter_ = nullptr;
+      texColorFxaa_ = nullptr;
+    }
     return;
   }
 
@@ -205,204 +289,225 @@ void Viewer::processFXAASetup() {
 }
 
 void Viewer::processFXAADraw() {
-  if (config_.aaType != AAType_FXAA) {
+  if (config_.aaType != AAType_FXAA || !fxaaFilter_) {
     return;
   }
-
   fxaaFilter_->draw();
 }
 
 void Viewer::setupScene() {
-  // point light
-  if (config_.showLight) {
-    setupPoints(scene_->pointLight);
+  if (config_.showLight && scene_->pointLight.material) {
+    setupMesh(scene_->pointLight, staticGpu_, scene_->pointLight.material->shadingModel,
+              {UniformBlock_Model, UniformBlock_Material});
   }
 
-  // world axis
-  if (config_.worldAxis) {
-    setupLines(scene_->worldAxis);
+  if (config_.worldAxis && scene_->worldAxis.material) {
+    setupMesh(scene_->worldAxis, staticGpu_, scene_->worldAxis.material->shadingModel,
+              {UniformBlock_Model, UniformBlock_Material});
   }
 
-  // floor
-  if (config_.showFloor) {
-    if (config_.wireframe) {
-      setupMeshBaseColor(scene_->floor, true);
-    } else {
-      setupMeshTextured(scene_->floor);
-    }
+  if (config_.showFloor && scene_->floor.material) {
+    ShadingModel floorShading = config_.wireframe ? Shading_BaseColor : scene_->floor.material->shadingModel;
+    setupMesh(scene_->floor, staticGpu_, floorShading,
+              {UniformBlock_Model, UniformBlock_Scene, UniformBlock_Material});
   }
 
-  // skybox
-  if (config_.showSkybox) {
+  if (config_.showSkybox && scene_->skybox.material) {
     setupSkybox(scene_->skybox);
   }
 
-  // model nodes
-  ModelNode &modelNode = scene_->model->rootNode;
-  setupModelNodes(modelNode, config_.wireframe);
+  if (scene_->model) {
+    setupModelNodes(scene_->model->rootNode, config_.wireframe);
+  }
 }
 
-void Viewer::setupPoints(ModelPoints &points) {
-  pipelineSetup(points, points.material->shadingModel,
-                {UniformBlock_Model, UniformBlock_Material});
+void Viewer::setupMesh(const MeshData &mesh, GpuResourceCache &cache, ShadingModel shading,
+                       const std::set<UniformBlockType> &uniformBlocks) {
+  if (!mesh.material) {
+    return;
+  }
+  getOrCreateVao(mesh, cache);
+  getOrCreateMaterialState(*mesh.material, shading, uniformBlocks, cache);
 }
 
-void Viewer::setupLines(ModelLines &lines) {
-  pipelineSetup(lines, lines.material->shadingModel,
-                {UniformBlock_Model, UniformBlock_Material});
-}
-
-void Viewer::setupSkybox(ModelMesh &skybox) {
-  pipelineSetup(skybox, skybox.material->shadingModel,
-                {UniformBlock_Model},
-                [&](RenderStates &rs) -> void {
-                  rs.depthFunc = config_.reverseZ ? DepthFunc_GEQUAL : DepthFunc_LEQUAL;
-                  rs.depthMask = false;
-                });
-}
-
-void Viewer::setupMeshBaseColor(ModelMesh &mesh, bool wireframe) {
-  pipelineSetup(mesh, Shading_BaseColor,
-                {UniformBlock_Model, UniformBlock_Scene, UniformBlock_Material},
-                [&](RenderStates &rs) -> void {
-                  rs.polygonMode = wireframe ? PolygonMode_LINE : PolygonMode_FILL;
-                });
-}
-
-void Viewer::setupMeshTextured(ModelMesh &mesh) {
-  pipelineSetup(mesh, mesh.material->shadingModel,
-                {UniformBlock_Model, UniformBlock_Scene, UniformBlock_Material});
-}
-
-void Viewer::setupModelNodes(ModelNode &node, bool wireframe) {
-  for (auto &mesh : node.meshes) {
-    // setup mesh
-    if (wireframe) {
-      setupMeshBaseColor(mesh, true);
-    } else {
-      setupMeshTextured(mesh);
+void Viewer::setupModelNodes(const ModelNode &node, bool wireframe) {
+  for (const auto &mesh : node.meshes) {
+    if (!mesh.material) {
+      continue;
     }
+    ShadingModel shading = wireframe ? Shading_BaseColor : mesh.material->shadingModel;
+    setupMesh(mesh, modelGpu_, shading,
+              {UniformBlock_Model, UniformBlock_Scene, UniformBlock_Material});
   }
 
-  // setup child
-  for (auto &childNode : node.children) {
+  for (const auto &childNode : node.children) {
     setupModelNodes(childNode, wireframe);
   }
 }
 
+void Viewer::setupSkybox(const MeshData &skybox) {
+  if (!skybox.material) {
+    return;
+  }
+  getOrCreateVao(skybox, staticGpu_);
+  if (!ensureSkyboxEnvTexture(*skybox.material)) {
+    return;
+  }
+
+  if (!skyboxGpu_.materialState) {
+    auto state = std::make_shared<MaterialRenderState>();
+    state->shadingModel = skybox.material->shadingModel;
+
+    std::set<std::string> defines;
+    if (const char *def = Material::samplerDefine(skyboxGpu_.envTexType)) {
+      defines.insert(def);
+    }
+
+    auto program = getOrCreateShaderProgram(state->shadingModel, defines);
+    if (!program) {
+      return;
+    }
+    state->shaderProgram = program;
+    state->shaderResources = std::make_shared<ShaderResources>();
+
+    const char *samplerName = Material::samplerName(skyboxGpu_.envTexType);
+    if (samplerName && skyboxGpu_.texEnv) {
+      auto uniform = renderer_->createUniformSampler(samplerName, *skyboxGpu_.texEnv);
+      uniform->setTexture(skyboxGpu_.texEnv);
+      state->shaderResources->samplers[skyboxGpu_.envTexType] = std::move(uniform);
+    }
+    state->shaderResources->blocks[UniformBlock_Model] = uniformBlockModel_;
+
+    skyboxGpu_.materialState = std::move(state);
+  }
+}
+
 void Viewer::drawScene(bool shadowPass) {
-  // update scene uniform
   updateUniformScene();
   updateUniformModel(glm::mat4(1.0f), camera_->viewMatrix());
 
-  // draw point light
-  if (!shadowPass && config_.showLight) {
-    updateUniformMaterial(*scene_->pointLight.material);
-    pipelineDraw(scene_->pointLight);
+  // Point light
+  if (!shadowPass && config_.showLight && scene_->pointLight.material) {
+    drawMesh(scene_->pointLight, staticGpu_, scene_->pointLight.material->shadingModel, false, 1.f);
   }
 
-  // draw world axis
-  if (!shadowPass && config_.worldAxis) {
-    updateUniformMaterial(*scene_->worldAxis.material);
-    pipelineDraw(scene_->worldAxis);
+  // World axis
+  if (!shadowPass && config_.worldAxis && scene_->worldAxis.material) {
+    drawMesh(scene_->worldAxis, staticGpu_, scene_->worldAxis.material->shadingModel, false, 1.f);
   }
 
-  // draw floor
-  if (!shadowPass && config_.showFloor) {
-    drawModelMesh(scene_->floor, shadowPass, 0.f);
+  // Floor
+  if (!shadowPass && config_.showFloor && scene_->floor.material) {
+    ShadingModel floorShading = config_.wireframe ? Shading_BaseColor : scene_->floor.material->shadingModel;
+    drawMesh(scene_->floor, staticGpu_, floorShading, shadowPass, 0.f,
+             config_.wireframe ? std::function<void(RenderStates &)>([](RenderStates &rs) {
+               rs.polygonMode = PolygonMode_LINE;
+             })
+                               : nullptr);
   }
 
-  // draw model nodes opaque
-  ModelNode &modelNode = scene_->model->rootNode;
-  drawModelNodes(modelNode, shadowPass, scene_->model->centeredTransform, Alpha_Opaque);
+  // Model opaque meshes
+  if (scene_->model) {
+    drawModelNodes(scene_->model->rootNode, shadowPass, scene_->model->centeredTransform, Alpha_Opaque);
+  }
 
-  // draw skybox
-  if (!shadowPass && config_.showSkybox) {
-    // view matrix only rotation
+  // Skybox
+  if (!shadowPass && config_.showSkybox && scene_->skybox.material) {
     updateUniformModel(glm::mat4(1.0f), glm::mat3(camera_->viewMatrix()));
-    pipelineDraw(scene_->skybox);
+    drawSkybox(scene_->skybox);
   }
 
-  // draw model nodes blend
-  drawModelNodes(modelNode, shadowPass, scene_->model->centeredTransform, Alpha_Blend);
+  // Model transparent meshes
+  if (scene_->model) {
+    drawModelNodes(scene_->model->rootNode, shadowPass, scene_->model->centeredTransform, Alpha_Blend);
+  }
 }
 
-void Viewer::drawModelNodes(ModelNode &node, bool shadowPass, glm::mat4 &transform, AlphaMode mode, float specular) {
+void Viewer::drawModelNodes(const ModelNode &node, bool shadowPass, const glm::mat4 &transform,
+                            AlphaMode mode, float specular) {
   glm::mat4 modelMatrix = transform * node.transform;
-
-  // update model uniform
   updateUniformModel(modelMatrix, camera_->viewMatrix());
 
-  // draw nodes
-  for (auto &mesh : node.meshes) {
-    if (mesh.material->alphaMode != mode) {
+  auto wireStateFn = config_.wireframe ? std::function<void(RenderStates &)>([](RenderStates &rs) {
+    rs.polygonMode = PolygonMode_LINE;
+  })
+                                       : nullptr;
+
+  for (const auto &mesh : node.meshes) {
+    if (!mesh.material || mesh.material->alphaMode != mode) {
       continue;
     }
 
-    // frustum cull
+    // Frustum cull this mesh only (must continue, never return and skip siblings/children!)
     if (!checkMeshFrustumCull(mesh, modelMatrix)) {
-      return;
+      continue;
     }
 
-    drawModelMesh(mesh, shadowPass, specular);
+    ShadingModel shading = config_.wireframe ? Shading_BaseColor : mesh.material->shadingModel;
+    drawMesh(mesh, modelGpu_, shading, shadowPass, specular, wireStateFn);
   }
 
-  // draw child
-  for (auto &childNode : node.children) {
+  for (const auto &childNode : node.children) {
     drawModelNodes(childNode, shadowPass, modelMatrix, mode, specular);
   }
 }
 
-void Viewer::drawModelMesh(ModelMesh &mesh, bool shadowPass, float specular) {
-  // update material
+void Viewer::drawMesh(const MeshData &mesh, GpuResourceCache &cache, ShadingModel shading,
+                      bool shadowPass, float specular,
+                      const std::function<void(RenderStates &rs)> &extraStates) {
+  if (!mesh.material) {
+    return;
+  }
+
+  auto vaoIt = cache.vaos.find(mesh.id);
+  auto matIt = cache.materials.find({mesh.material->id, shading});
+  if (vaoIt == cache.vaos.end() || matIt == cache.materials.end() || !matIt->second || !matIt->second->valid()) {
+    return;
+  }
+
+  auto &matState = *matIt->second;
   updateUniformMaterial(*mesh.material, specular);
 
-  // update IBL textures
-  if (mesh.material->shadingModel == Shading_PBR) {
-    updateIBLTextures(mesh.material->materialObj.get());
+  if (shading == Shading_PBR) {
+    updateIBLTextures(matState);
+  }
+  if (shading != Shading_Skybox && shading != Shading_BaseColor) {
+    updateShadowTextures(matState, shadowPass || !config_.shadowMap);
   }
 
-  // update shadow textures
-  if (config_.shadowMap) {
-    updateShadowTextures(mesh.material->materialObj.get(), shadowPass);
-  }
-
-  // draw mesh
-  pipelineDraw(mesh);
+  auto pipelineStates = getOrCreatePipelineStates(mesh, extraStates);
+  renderer_->setVertexArrayObject(vaoIt->second.vao);
+  renderer_->setShaderProgram(matState.shaderProgram);
+  renderer_->setShaderResources(matState.shaderResources);
+  renderer_->setPipelineStates(pipelineStates);
+  renderer_->draw();
 }
 
-void Viewer::pipelineSetup(ModelBase &model, ShadingModel shading, const std::set<int> &uniformBlocks,
-                           const std::function<void(RenderStates &rs)> &extraStates) {
-  setupVertexArray(model);
-
-  // reset materialObj if ShadingModel changed
-  if (model.material->materialObj != nullptr) {
-    if (model.material->materialObj->shadingModel != shading) {
-      model.material->materialObj = nullptr;
-    }
+void Viewer::drawSkybox(const MeshData &skybox) {
+  if (!skyboxGpu_.materialState || !skyboxGpu_.materialState->valid()) {
+    return;
+  }
+  auto vaoIt = staticGpu_.vaos.find(skybox.id);
+  if (vaoIt == staticGpu_.vaos.end()) {
+    return;
   }
 
-  setupMaterial(model, shading, uniformBlocks, extraStates);
-}
+  auto pipelineStates = getOrCreatePipelineStates(skybox, [&](RenderStates &rs) {
+    rs.depthFunc = config_.reverseZ ? DepthFunc_GEQUAL : DepthFunc_LEQUAL;
+    rs.depthMask = false;
+  });
 
-void Viewer::pipelineDraw(ModelBase &model) {
-  auto &materialObj = model.material->materialObj;
-
-  renderer_->setVertexArrayObject(model.vao);
-  renderer_->setShaderProgram(materialObj->shaderProgram);
-  renderer_->setShaderResources(materialObj->shaderResources);
-  renderer_->setPipelineStates(materialObj->pipelineStates);
+  renderer_->setVertexArrayObject(vaoIt->second.vao);
+  renderer_->setShaderProgram(skyboxGpu_.materialState->shaderProgram);
+  renderer_->setShaderResources(skyboxGpu_.materialState->shaderResources);
+  renderer_->setPipelineStates(pipelineStates);
   renderer_->draw();
 }
 
 void Viewer::setupMainBuffers() {
-  if (config_.aaType == AAType_MSAA) {
-    setupMainColorBuffer(true);
-    setupMainDepthBuffer(true);
-  } else {
-    setupMainColorBuffer(false);
-    setupMainDepthBuffer(false);
-  }
+  bool multiSample = (config_.aaType == AAType_MSAA);
+  setupMainColorBuffer(multiSample);
+  setupMainDepthBuffer(multiSample);
 
   if (!fboMain_) {
     fboMain_ = renderer_->createFrameBuffer(false);
@@ -454,7 +559,11 @@ void Viewer::setupShadowMapBuffers() {
 }
 
 void Viewer::setupMainColorBuffer(bool multiSample) {
-  if (!texColorMain_ || texColorMain_->multiSample != multiSample) {
+  if (!texColorMain_ || texColorMain_->multiSample != multiSample ||
+      texColorMain_->width != width_ || texColorMain_->height != height_) {
+    if (texColorMain_) {
+      onBeforeRecreateMainTargets();
+    }
     TextureDesc texDesc{};
     texDesc.width = width_;
     texDesc.height = height_;
@@ -475,7 +584,11 @@ void Viewer::setupMainColorBuffer(bool multiSample) {
 }
 
 void Viewer::setupMainDepthBuffer(bool multiSample) {
-  if (!texDepthMain_ || texDepthMain_->multiSample != multiSample) {
+  if (!texDepthMain_ || texDepthMain_->multiSample != multiSample ||
+      texDepthMain_->width != width_ || texDepthMain_->height != height_) {
+    if (texDepthMain_) {
+      waitRenderIdle();
+    }
     TextureDesc texDesc{};
     texDesc.width = width_;
     texDesc.height = height_;
@@ -495,201 +608,227 @@ void Viewer::setupMainDepthBuffer(bool multiSample) {
   }
 }
 
-void Viewer::setupVertexArray(ModelVertexes &vertexes) {
-  if (!vertexes.vao) {
-    vertexes.vao = renderer_->createVertexArrayObject(vertexes);
-  }
-}
-
-void Viewer::setupTextures(Material &material) {
-  for (auto &kv : material.textureData) {
-    TextureDesc texDesc{};
-    texDesc.width = (int) kv.second.width;
-    texDesc.height = (int) kv.second.height;
-    texDesc.format = TextureFormat_RGBA8;
-    texDesc.usage = TextureUsage_Sampler | TextureUsage_UploadData;
-    texDesc.useMipmaps = false;
-    texDesc.multiSample = false;
-
-    SamplerDesc sampler{};
-    sampler.wrapS = kv.second.wrapModeU;
-    sampler.wrapT = kv.second.wrapModeV;
-    sampler.filterMin = Filter_LINEAR;
-    sampler.filterMag = Filter_LINEAR;
-
-    std::shared_ptr<Texture> texture = nullptr;
-    switch (kv.first) {
-      case MaterialTexType_IBL_IRRADIANCE:
-      case MaterialTexType_IBL_PREFILTER: {
-        // skip ibl textures
-        break;
-      }
-      case MaterialTexType_CUBE: {
-        texDesc.type = TextureType_CUBE;
-        sampler.wrapR = kv.second.wrapModeW;
-        break;
-      }
-      default: {
-        texDesc.type = TextureType_2D;
-        texDesc.useMipmaps = config_.mipmaps;
-        sampler.filterMin = config_.mipmaps ? Filter_LINEAR_MIPMAP_LINEAR : Filter_LINEAR;
-        break;
-      }
+std::shared_ptr<VertexArrayObject> Viewer::getOrCreateVao(const MeshData &mesh, GpuResourceCache &cache) {
+  auto it = cache.vaos.find(mesh.id);
+  if (it != cache.vaos.end()) {
+    if (it->second.version != mesh.vertexVersion) {
+      VertexArray va = mesh.makeVertexArray();
+      it->second.vao->updateVertexData(va.vertexesBuffer, va.vertexesBufferLength);
+      it->second.version = mesh.vertexVersion;
     }
-    texture = renderer_->createTexture(texDesc);
-    texture->setSamplerDesc(sampler);
-    texture->setImageData(kv.second.data);
-    texture->tag = kv.second.tag;
-    material.textures[kv.first] = texture;
+    return it->second.vao;
   }
 
-  // default shadow depth texture
-  if (material.shadingModel != Shading_Skybox) {
-    material.textures[MaterialTexType_SHADOWMAP] = shadowPlaceholder_;
-  }
-
-  // default IBL texture
-  if (material.shadingModel == Shading_PBR) {
-    material.textures[MaterialTexType_IBL_IRRADIANCE] = iblPlaceholder_;
-    material.textures[MaterialTexType_IBL_PREFILTER] = iblPlaceholder_;
-  }
+  VertexArray va = mesh.makeVertexArray();
+  VaoEntry entry{};
+  entry.vao = renderer_->createVertexArrayObject(va);
+  entry.version = mesh.vertexVersion;
+  cache.vaos[mesh.id] = entry;
+  return entry.vao;
 }
 
-void Viewer::setupSamplerUniforms(Material &material) {
-  for (auto &kv : material.textures) {
-    // create sampler uniform
-    const char *samplerName = Material::samplerName((MaterialTexType) kv.first);
-    if (samplerName) {
-      auto uniform = renderer_->createUniformSampler(samplerName, *kv.second);
-      uniform->setTexture(kv.second);
-      material.materialObj->shaderResources->samplers[kv.first] = std::move(uniform);
-    }
+std::shared_ptr<Texture> Viewer::getOrCreateTexture(MaterialTexType texType,
+                                                    const TextureData &texData,
+                                                    GpuResourceCache &cache) {
+  TextureType gpuTexType = (texType == MaterialTexType_CUBE) ? TextureType_CUBE : TextureType_2D;
+  bool useMipmaps = (gpuTexType == TextureType_2D) && config_.mipmaps;
+
+  TextureCacheKey key{};
+  if (!texData.tag.empty()) {
+    key.tag = texData.tag;
+  } else {
+    uintptr_t ptrId = texData.data.empty() ? 0 : reinterpret_cast<uintptr_t>(texData.data[0].get());
+    key.tag = "__mem_" + std::to_string(ptrId);
   }
+  key.type = gpuTexType;
+  key.wrapS = texData.wrapModeU;
+  key.wrapT = texData.wrapModeV;
+  key.wrapR = (gpuTexType == TextureType_CUBE) ? texData.wrapModeW : Wrap_CLAMP_TO_EDGE;
+  key.mipmaps = useMipmaps;
+
+  auto it = cache.textures.find(key);
+  if (it != cache.textures.end()) {
+    return it->second;
+  }
+
+  TextureDesc texDesc{};
+  texDesc.width = static_cast<int>(texData.width);
+  texDesc.height = static_cast<int>(texData.height);
+  texDesc.type = gpuTexType;
+  texDesc.format = TextureFormat_RGBA8;
+  texDesc.usage = TextureUsage_Sampler | TextureUsage_UploadData;
+  texDesc.useMipmaps = useMipmaps;
+  texDesc.multiSample = false;
+
+  SamplerDesc sampler{};
+  sampler.wrapS = key.wrapS;
+  sampler.wrapT = key.wrapT;
+  sampler.wrapR = key.wrapR;
+  sampler.filterMin = useMipmaps ? Filter_LINEAR_MIPMAP_LINEAR : Filter_LINEAR;
+  sampler.filterMag = Filter_LINEAR;
+
+  auto texture = renderer_->createTexture(texDesc);
+  if (!texture) {
+    return nullptr;
+  }
+  texture->setSamplerDesc(sampler);
+  texture->setImageData(texData.data);
+  texture->tag = texData.tag;
+
+  cache.textures[key] = texture;
+  return texture;
 }
 
-bool Viewer::setupShaderProgram(Material &material, ShadingModel shading) {
-  size_t cacheKey = getShaderProgramCacheKey(shading, material.shaderDefines);
-
-  // try cache
-  auto cachedProgram = programCache_.find(cacheKey);
-  if (cachedProgram != programCache_.end()) {
-    material.materialObj->shaderProgram = cachedProgram->second;
-    material.materialObj->shaderResources = std::make_shared<ShaderResources>();
-    return true;
+std::shared_ptr<ShaderProgram> Viewer::getOrCreateShaderProgram(ShadingModel shading,
+                                                                const std::set<std::string> &defines) {
+  ShaderProgramCacheKey key{shading, defines};
+  auto it = programCache_.find(key);
+  if (it != programCache_.end()) {
+    return it->second;
   }
 
   auto program = renderer_->createShaderProgram();
-  program->addDefines(material.shaderDefines);
-
-  bool success = loadShaders(*program, shading);
-  if (success) {
-    // add to cache
-    programCache_[cacheKey] = program;
-    material.materialObj->shaderProgram = program;
-    material.materialObj->shaderResources = std::make_shared<ShaderResources>();
-  } else {
-    LOGE("setupShaderProgram failed: %s", Material::shadingModelStr(shading));
+  program->addDefines(defines);
+  if (!loadShaders(*program, shading)) {
+    LOGE("getOrCreateShaderProgram failed: %s", Material::shadingModelStr(shading));
+    return nullptr;
   }
-
-  return success;
+  programCache_[key] = program;
+  return program;
 }
 
-void Viewer::setupPipelineStates(ModelBase &model, const std::function<void(RenderStates &rs)> &extraStates) {
-  auto &material = *model.material;
+std::shared_ptr<PipelineStates> Viewer::getOrCreatePipelineStates(
+    const MeshData &mesh,
+    const std::function<void(RenderStates &rs)> &extraStates) {
+  const auto &material = *mesh.material;
   RenderStates rs;
-  rs.blend = material.alphaMode == Alpha_Blend;
+  rs.blend = (material.alphaMode == Alpha_Blend);
   rs.blendParams.SetBlendFactor(BlendFactor_SRC_ALPHA, BlendFactor_ONE_MINUS_SRC_ALPHA);
 
   rs.depthTest = config_.depthTest;
-  rs.depthMask = !rs.blend;   // disable depth write if blending enabled
+  rs.depthMask = !rs.blend;
   rs.depthFunc = config_.reverseZ ? DepthFunc_GREATER : DepthFunc_LESS;
 
   rs.cullFace = config_.cullFace && (!material.doubleSided);
-  rs.primitiveType = model.primitiveType;
+  rs.primitiveType = mesh.primitiveType;
   rs.polygonMode = PolygonMode_FILL;
-
   rs.lineWidth = material.lineWidth;
 
   if (extraStates) {
     extraStates(rs);
   }
 
-  size_t cacheKey = getPipelineCacheKey(material, rs);
-  auto it = pipelineCache_.find(cacheKey);
+  PipelineStatesCacheKey key{rs};
+  auto it = pipelineCache_.find(key);
   if (it != pipelineCache_.end()) {
-    material.materialObj->pipelineStates = it->second;
-  } else {
-    auto pipelineStates = renderer_->createPipelineStates(rs);
-    material.materialObj->pipelineStates = pipelineStates;
-    pipelineCache_[cacheKey] = pipelineStates;
+    return it->second;
   }
+
+  auto pipelineStates = renderer_->createPipelineStates(rs);
+  pipelineCache_[key] = pipelineStates;
+  return pipelineStates;
 }
 
-void Viewer::setupMaterial(ModelBase &model, ShadingModel shading, const std::set<int> &uniformBlocks,
-                           const std::function<void(RenderStates &rs)> &extraStates) {
-  auto &material = *model.material;
-  if (material.textures.empty()) {
-    setupTextures(material);
-    material.shaderDefines = generateShaderDefines(material);
+std::shared_ptr<Viewer::MaterialRenderState> Viewer::getOrCreateMaterialState(
+    const Material &material,
+    ShadingModel shading,
+    const std::set<UniformBlockType> &uniformBlocks,
+    GpuResourceCache &cache) {
+  MaterialCacheKey key{material.id, shading};
+  auto it = cache.materials.find(key);
+  if (it != cache.materials.end()) {
+    return it->second;
   }
 
-  if (!material.materialObj) {
-    material.materialObj = std::make_shared<MaterialObject>();
-    material.materialObj->shadingModel = shading;
-
-    // setup uniform samplers
-    if (setupShaderProgram(material, shading)) {
-      setupSamplerUniforms(material);
+  // Upload or reuse deduplicated GPU textures for this material
+  std::map<MaterialTexType, std::shared_ptr<Texture>> boundTextures;
+  for (const auto &kv : material.textureData) {
+    if (kv.first == MaterialTexType_IBL_IRRADIANCE || kv.first == MaterialTexType_IBL_PREFILTER) {
+      continue;
     }
-
-    // setup uniform blocks
-    for (auto &key : uniformBlocks) {
-      std::shared_ptr<UniformBlock> uniform = nullptr;
-      switch (key) {
-        case UniformBlock_Scene: {
-          uniform = uniformBlockScene_;
-          break;
-        }
-        case UniformBlock_Model: {
-          uniform = uniformBlockModel_;
-          break;
-        }
-        case UniformBlock_Material: {
-          uniform = uniformBlockMaterial_;
-          break;
-        }
-        default:
-          break;
-      }
-      if (uniform) {
-        material.materialObj->shaderResources->blocks[key] = uniform;
-      }
+    auto tex = getOrCreateTexture(kv.first, kv.second, cache);
+    if (tex) {
+      boundTextures[kv.first] = std::move(tex);
     }
   }
 
-  setupPipelineStates(model, extraStates);
+  if (shading != Shading_Skybox && shading != Shading_BaseColor) {
+    boundTextures[MaterialTexType_SHADOWMAP] = shadowPlaceholder_;
+  }
+  if (shading == Shading_PBR) {
+    boundTextures[MaterialTexType_IBL_IRRADIANCE] = iblPlaceholder_;
+    boundTextures[MaterialTexType_IBL_PREFILTER] = iblPlaceholder_;
+  }
+
+  // Compute shader defines from active texture slots
+  std::set<std::string> shaderDefines;
+  for (const auto &kv : boundTextures) {
+    if (const char *def = Material::samplerDefine(kv.first)) {
+      shaderDefines.insert(def);
+    }
+  }
+
+  auto program = getOrCreateShaderProgram(shading, shaderDefines);
+  if (!program) {
+    return nullptr;
+  }
+
+  auto state = std::make_shared<MaterialRenderState>();
+  state->shadingModel = shading;
+  state->shaderProgram = std::move(program);
+  state->shaderResources = std::make_shared<ShaderResources>();
+
+  // Bind texture samplers
+  for (const auto &kv : boundTextures) {
+    const char *samplerName = Material::samplerName(kv.first);
+    if (samplerName && kv.second) {
+      auto uniform = renderer_->createUniformSampler(samplerName, *kv.second);
+      uniform->setTexture(kv.second);
+      state->shaderResources->samplers[kv.first] = std::move(uniform);
+    }
+  }
+
+  // Bind uniform blocks
+  for (UniformBlockType blockType : uniformBlocks) {
+    std::shared_ptr<UniformBlock> uniform = nullptr;
+    switch (blockType) {
+      case UniformBlock_Scene:
+        uniform = uniformBlockScene_;
+        break;
+      case UniformBlock_Model:
+        uniform = uniformBlockModel_;
+        break;
+      case UniformBlock_Material:
+        uniform = uniformBlockMaterial_;
+        break;
+      default:
+        break;
+    }
+    if (uniform) {
+      state->shaderResources->blocks[blockType] = std::move(uniform);
+    }
+  }
+
+  cache.materials[key] = state;
+  return state;
 }
 
 void Viewer::updateUniformScene() {
-  static UniformsScene uniformsScene{};
-
+  UniformsScene uniformsScene{};
   uniformsScene.u_ambientColor = config_.ambientColor;
   uniformsScene.u_cameraPosition = camera_->eye();
   uniformsScene.u_pointLightPosition = config_.pointLightPosition;
   uniformsScene.u_pointLightColor = config_.pointLightColor;
-
   uniformBlockScene_->setData(&uniformsScene, sizeof(UniformsScene));
 }
 
 void Viewer::updateUniformModel(const glm::mat4 &model, const glm::mat4 &view) {
-  static UniformsModel uniformsModel{};
-
+  UniformsModel uniformsModel{};
   uniformsModel.u_reverseZ = config_.reverseZ ? 1u : 0u;
   uniformsModel.u_modelMatrix = model;
   uniformsModel.u_modelViewProjectionMatrix = camera_->projectionMatrix() * view * model;
   uniformsModel.u_inverseTransposeModelMatrix = glm::mat3(glm::transpose(glm::inverse(model)));
 
-  // shadow mvp
   if (config_.shadowMap && cameraDepth_) {
     const glm::mat4 biasMat = glm::mat4(0.5f, 0.0f, 0.0f, 0.0f,
                                         0.0f, 0.5f, 0.0f, 0.0f,
@@ -701,147 +840,206 @@ void Viewer::updateUniformModel(const glm::mat4 &model, const glm::mat4 &view) {
   uniformBlockModel_->setData(&uniformsModel, sizeof(UniformsModel));
 }
 
-void Viewer::updateUniformMaterial(Material &material, float specular) {
-  static UniformsMaterial uniformsMaterial{};
-
+void Viewer::updateUniformMaterial(const Material &material, float specular) {
+  UniformsMaterial uniformsMaterial{};
   uniformsMaterial.u_enableLight = config_.showLight ? 1u : 0u;
   uniformsMaterial.u_enableIBL = iBLEnabled() ? 1u : 0u;
   uniformsMaterial.u_enableShadow = config_.shadowMap ? 1u : 0u;
-
   uniformsMaterial.u_pointSize = material.pointSize;
   uniformsMaterial.u_kSpecular = specular;
   uniformsMaterial.u_baseColor = material.baseColor;
-
   uniformBlockMaterial_->setData(&uniformsMaterial, sizeof(UniformsMaterial));
 }
 
+bool Viewer::ensureSkyboxEnvTexture(const Material &material) {
+  if (skyboxGpu_.texEnv) {
+    return true;
+  }
+
+  auto cubeIt = material.textureData.find(MaterialTexType_CUBE);
+  if (cubeIt != material.textureData.end()) {
+    const auto &texData = cubeIt->second;
+    TextureDesc desc{};
+    desc.width = static_cast<int>(texData.width);
+    desc.height = static_cast<int>(texData.height);
+    desc.type = TextureType_CUBE;
+    desc.format = TextureFormat_RGBA8;
+    desc.usage = TextureUsage_Sampler | TextureUsage_UploadData;
+
+    SamplerDesc sampler{};
+    sampler.wrapS = texData.wrapModeU;
+    sampler.wrapT = texData.wrapModeV;
+    sampler.wrapR = texData.wrapModeW;
+    sampler.filterMin = Filter_LINEAR;
+    sampler.filterMag = Filter_LINEAR;
+
+    auto tex = renderer_->createTexture(desc);
+    if (!tex) {
+      return false;
+    }
+    tex->setSamplerDesc(sampler);
+    tex->setImageData(texData.data);
+    tex->tag = texData.tag;
+
+    skyboxGpu_.texEnv = std::move(tex);
+    skyboxGpu_.envTexType = MaterialTexType_CUBE;
+    return true;
+  }
+
+  auto eqIt = material.textureData.find(MaterialTexType_EQUIRECTANGULAR);
+  if (eqIt != material.textureData.end()) {
+    const auto &texData = eqIt->second;
+    TextureDesc desc{};
+    desc.width = static_cast<int>(texData.width);
+    desc.height = static_cast<int>(texData.height);
+    desc.type = TextureType_2D;
+    desc.format = TextureFormat_RGBA8;
+    desc.usage = TextureUsage_Sampler | TextureUsage_UploadData;
+
+    SamplerDesc sampler{};
+    sampler.wrapS = texData.wrapModeU;
+    sampler.wrapT = texData.wrapModeV;
+    sampler.filterMin = Filter_LINEAR;
+    sampler.filterMag = Filter_LINEAR;
+
+    auto tex = renderer_->createTexture(desc);
+    if (!tex) {
+      return false;
+    }
+    tex->setSamplerDesc(sampler);
+    tex->setImageData(texData.data);
+    tex->tag = texData.tag;
+
+    skyboxGpu_.texEnv = std::move(tex);
+    skyboxGpu_.envTexType = MaterialTexType_EQUIRECTANGULAR;
+    return true;
+  }
+
+  return false;
+}
+
 bool Viewer::initSkyboxIBL() {
-  if (!(config_.showSkybox && config_.pbrIbl)) {
+  if (!(config_.showSkybox && config_.pbrIbl) || !scene_->skybox.material) {
     return false;
+  }
+
+  if (skyboxGpu_.iblReady) {
+    return true;
   }
 
   if (!iblGenerator_) {
     iblGenerator_ = std::make_shared<IBLGenerator>(renderer_);
   }
 
-  if (getSkyboxMaterial()->iblReady) {
-    return true;
-  }
-
-  auto &skybox = scene_->skybox;
-  if (skybox.material->textures.empty()) {
-    setupTextures(*skybox.material);
-  }
-
-  std::shared_ptr<Texture> textureCube = nullptr;
-
-  // convert equirectangular to cube map if needed
-  auto texCubeIt = skybox.material->textures.find(MaterialTexType_CUBE);
-  if (texCubeIt == skybox.material->textures.end()) {
-    auto texEqIt = skybox.material->textures.find(MaterialTexType_EQUIRECTANGULAR);
-    if (texEqIt != skybox.material->textures.end()) {
-      auto tex2d = std::dynamic_pointer_cast<Texture>(texEqIt->second);
-      auto cubeSize = std::min(tex2d->width, tex2d->height);
-      auto texCvt = createTextureCubeDefault(cubeSize, cubeSize, TextureUsage_AttachmentColor | TextureUsage_Sampler);
-      auto success = iblGenerator_->convertEquirectangular([&](ShaderProgram &program) -> bool {
-                                                             return loadShaders(program, Shading_Skybox);
-                                                           },
-                                                           tex2d,
-                                                           texCvt);
-
-      LOGD("convert equirectangular to cube map: %s.", success ? "success" : "failed");
-      if (success) {
-        textureCube = texCvt;
-        skybox.material->textures[MaterialTexType_CUBE] = texCvt;
-
-        // update skybox material
-        renderer_->waitIdle();
-        skybox.material->textures.erase(MaterialTexType_EQUIRECTANGULAR);
-        skybox.material->shaderDefines = generateShaderDefines(*skybox.material);
-        skybox.material->materialObj = nullptr;
-      }
+  // Always wait idle and release temporary IBL generator contexts on exit (success or failure)
+  struct IblScopeGuard {
+    Renderer *renderer;
+    IBLGenerator *gen;
+    ~IblScopeGuard() {
+      if (renderer) renderer->waitIdle();
+      if (gen) gen->clearCaches();
     }
-  } else {
-    textureCube = std::dynamic_pointer_cast<Texture>(texCubeIt->second);
+  } guard{renderer_.get(), iblGenerator_.get()};
+
+  if (!ensureSkyboxEnvTexture(*scene_->skybox.material)) {
+    LOGE("initSkyboxIBL failed: skybox environment texture not available");
+    return false;
   }
 
+  std::shared_ptr<Texture> oldEqTex;  // kept alive until waitIdle() in guard
+  if (skyboxGpu_.envTexType == MaterialTexType_EQUIRECTANGULAR) {
+    auto tex2d = skyboxGpu_.texEnv;
+    int cubeSize = std::min(tex2d->width, tex2d->height);
+    auto texCvt = createTextureCubeDefault(cubeSize, cubeSize, TextureUsage_AttachmentColor | TextureUsage_Sampler);
+    bool success = iblGenerator_->convertEquirectangular(
+        [&](ShaderProgram &program) -> bool { return loadShaders(program, Shading_Skybox); },
+        tex2d,
+        texCvt);
+    LOGD("convert equirectangular to cube map: %s.", success ? "success" : "failed");
+    if (!success) {
+      return false;
+    }
+    oldEqTex = skyboxGpu_.texEnv;
+    skyboxGpu_.texEnv = std::move(texCvt);
+    skyboxGpu_.envTexType = MaterialTexType_CUBE;
+    skyboxGpu_.materialState = nullptr;  // rebuild skybox shader state for CUBE_MAP
+  }
+
+  auto textureCube = skyboxGpu_.texEnv;
   if (!textureCube) {
     LOGE("initSkyboxIBL failed: skybox texture cube not available");
     return false;
   }
 
-  // generate irradiance map
+  // Generate irradiance map
   LOGD("generate ibl irradiance map ...");
-  auto texIrradiance = createTextureCubeDefault(kIrradianceMapSize, kIrradianceMapSize, TextureUsage_AttachmentColor | TextureUsage_Sampler);
-  if (iblGenerator_->generateIrradianceMap([&](ShaderProgram &program) -> bool {
-                                             return loadShaders(program, Shading_IBL_Irradiance);
-                                           },
-                                           textureCube,
-                                           texIrradiance)) {
-    skybox.material->textures[MaterialTexType_IBL_IRRADIANCE] = std::move(texIrradiance);
-  } else {
+  auto texIrradiance = createTextureCubeDefault(kIrradianceMapSize, kIrradianceMapSize,
+                                                TextureUsage_AttachmentColor | TextureUsage_Sampler);
+  if (!iblGenerator_->generateIrradianceMap(
+          [&](ShaderProgram &program) -> bool { return loadShaders(program, Shading_IBL_Irradiance); },
+          textureCube,
+          texIrradiance)) {
     LOGE("initSkyboxIBL failed: generate irradiance map failed");
     return false;
   }
   LOGD("generate ibl irradiance map done.");
 
-  // generate prefilter map
+  // Generate prefilter map
   LOGD("generate ibl prefilter map ...");
-  auto texPrefilter = createTextureCubeDefault(kPrefilterMapSize, kPrefilterMapSize, TextureUsage_AttachmentColor | TextureUsage_Sampler, true);
-  if (iblGenerator_->generatePrefilterMap([&](ShaderProgram &program) -> bool {
-                                            return loadShaders(program, Shading_IBL_Prefilter);
-                                          },
-                                          textureCube,
-                                          texPrefilter)) {
-    skybox.material->textures[MaterialTexType_IBL_PREFILTER] = std::move(texPrefilter);
-  } else {
+  auto texPrefilter = createTextureCubeDefault(kPrefilterMapSize, kPrefilterMapSize,
+                                               TextureUsage_AttachmentColor | TextureUsage_Sampler, true);
+  if (!iblGenerator_->generatePrefilterMap(
+          [&](ShaderProgram &program) -> bool { return loadShaders(program, Shading_IBL_Prefilter); },
+          textureCube,
+          texPrefilter)) {
     LOGE("initSkyboxIBL failed: generate prefilter map failed");
     return false;
   }
   LOGD("generate ibl prefilter map done.");
 
-  // cleanup gpu resources until render finished
-  // TODO auto release
-  renderer_->waitIdle();
-  iblGenerator_->clearCaches();
-  getSkyboxMaterial()->iblReady = true;
+  skyboxGpu_.texIrradiance = std::move(texIrradiance);
+  skyboxGpu_.texPrefilter = std::move(texPrefilter);
+  skyboxGpu_.iblReady = true;
   return true;
 }
 
-bool Viewer::iBLEnabled() {
-  return config_.showSkybox && config_.pbrIbl && getSkyboxMaterial()->iblReady;
+bool Viewer::iBLEnabled() const {
+  return config_.showSkybox && config_.pbrIbl && skyboxGpu_.iblReady;
 }
 
-SkyboxMaterial *Viewer::getSkyboxMaterial() {
-  return dynamic_cast<SkyboxMaterial *>(scene_->skybox.material.get());
-}
-
-void Viewer::updateIBLTextures(MaterialObject *materialObj) {
-  if (!materialObj->shaderResources) {
+void Viewer::updateIBLTextures(MaterialRenderState &matState) {
+  if (!matState.shaderResources) {
+    return;
+  }
+  auto &samplers = matState.shaderResources->samplers;
+  auto irrIt = samplers.find(MaterialTexType_IBL_IRRADIANCE);
+  auto preIt = samplers.find(MaterialTexType_IBL_PREFILTER);
+  if (irrIt == samplers.end() || preIt == samplers.end()) {
     return;
   }
 
-  auto &samplers = materialObj->shaderResources->samplers;
-  if (iBLEnabled()) {
-    auto &skyboxTextures = scene_->skybox.material->textures;
-    samplers[MaterialTexType_IBL_IRRADIANCE]->setTexture(skyboxTextures[MaterialTexType_IBL_IRRADIANCE]);
-    samplers[MaterialTexType_IBL_PREFILTER]->setTexture(skyboxTextures[MaterialTexType_IBL_PREFILTER]);
+  if (iBLEnabled() && skyboxGpu_.texIrradiance && skyboxGpu_.texPrefilter) {
+    irrIt->second->setTexture(skyboxGpu_.texIrradiance);
+    preIt->second->setTexture(skyboxGpu_.texPrefilter);
   } else {
-    samplers[MaterialTexType_IBL_IRRADIANCE]->setTexture(iblPlaceholder_);
-    samplers[MaterialTexType_IBL_PREFILTER]->setTexture(iblPlaceholder_);
+    irrIt->second->setTexture(iblPlaceholder_);
+    preIt->second->setTexture(iblPlaceholder_);
   }
 }
 
-void Viewer::updateShadowTextures(MaterialObject *materialObj, bool shadowPass) {
-  if (!materialObj->shaderResources) {
+void Viewer::updateShadowTextures(MaterialRenderState &matState, bool shadowPass) {
+  if (!matState.shaderResources) {
     return;
   }
-
-  auto &samplers = materialObj->shaderResources->samplers;
-  if (shadowPass) {
-    samplers[MaterialTexType_SHADOWMAP]->setTexture(shadowPlaceholder_);
+  auto &samplers = matState.shaderResources->samplers;
+  auto it = samplers.find(MaterialTexType_SHADOWMAP);
+  if (it == samplers.end()) {
+    return;
+  }
+  if (shadowPass || !texDepthShadow_) {
+    it->second->setTexture(shadowPlaceholder_);
   } else {
-    samplers[MaterialTexType_SHADOWMAP]->setTexture(texDepthShadow_);
+    it->second->setTexture(texDepthShadow_);
   }
 }
 
@@ -868,7 +1066,8 @@ std::shared_ptr<Texture> Viewer::createTextureCubeDefault(int width, int height,
   return textureCube;
 }
 
-std::shared_ptr<Texture> Viewer::createTexture2DDefault(int width, int height, TextureFormat format, uint32_t usage, bool mipmaps) {
+std::shared_ptr<Texture> Viewer::createTexture2DDefault(int width, int height, TextureFormat format,
+                                                        uint32_t usage, bool mipmaps) {
   TextureDesc texDesc{};
   texDesc.width = width;
   texDesc.height = height;
@@ -891,57 +1090,10 @@ std::shared_ptr<Texture> Viewer::createTexture2DDefault(int width, int height, T
   return texture2d;
 }
 
-std::set<std::string> Viewer::generateShaderDefines(Material &material) {
-  std::set<std::string> shaderDefines;
-  for (auto &kv : material.textures) {
-    const char *samplerDefine = Material::samplerDefine((MaterialTexType) kv.first);
-    if (samplerDefine) {
-      shaderDefines.insert(samplerDefine);
-    }
-  }
-  return shaderDefines;
-}
-
-size_t Viewer::getShaderProgramCacheKey(ShadingModel shading, const std::set<std::string> &defines) {
-  size_t seed = 0;
-  HashUtils::hashCombine(seed, (int) shading);
-  for (auto &def : defines) {
-    HashUtils::hashCombine(seed, def);
-  }
-  return seed;
-}
-
-size_t Viewer::getPipelineCacheKey(Material &material, const RenderStates &rs) {
-  size_t seed = 0;
-
-  HashUtils::hashCombine(seed, (int) material.materialObj->shadingModel);
-
-  // TODO pack together
-  HashUtils::hashCombine(seed, rs.blend);
-  HashUtils::hashCombine(seed, (int) rs.blendParams.blendFuncRgb);
-  HashUtils::hashCombine(seed, (int) rs.blendParams.blendSrcRgb);
-  HashUtils::hashCombine(seed, (int) rs.blendParams.blendDstRgb);
-  HashUtils::hashCombine(seed, (int) rs.blendParams.blendFuncAlpha);
-  HashUtils::hashCombine(seed, (int) rs.blendParams.blendSrcAlpha);
-  HashUtils::hashCombine(seed, (int) rs.blendParams.blendDstAlpha);
-
-  HashUtils::hashCombine(seed, rs.depthTest);
-  HashUtils::hashCombine(seed, rs.depthMask);
-  HashUtils::hashCombine(seed, (int) rs.depthFunc);
-
-  HashUtils::hashCombine(seed, rs.cullFace);
-  HashUtils::hashCombine(seed, (int) rs.primitiveType);
-  HashUtils::hashCombine(seed, (int) rs.polygonMode);
-
-  HashUtils::hashCombine(seed, rs.lineWidth);
-
-  return seed;
-}
-
-bool Viewer::checkMeshFrustumCull(ModelMesh &mesh, const glm::mat4 &transform) {
+bool Viewer::checkMeshFrustumCull(const MeshData &mesh, const glm::mat4 &transform) const {
   BoundingBox bbox = mesh.aabb.transform(transform);
   return camera_->getFrustum().intersects(bbox);
 }
 
-}
-}
+}  // namespace View
+}  // namespace SoftGL

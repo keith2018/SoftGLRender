@@ -6,6 +6,9 @@
 
 #pragma once
 
+#include <cstdint>
+#include <algorithm>
+#include <cstring>
 #include "Base/Logger.h"
 #include "Render/Uniform.h"
 #include "Render/Software/ShaderProgramSoft.h"
@@ -15,24 +18,29 @@ namespace SoftGL {
 class UniformBlockSoft : public UniformBlock {
  public:
   UniformBlockSoft(const std::string &name, int size) : UniformBlock(name, size) {
-    buffer_.resize(size);
+    buffer_.resize(static_cast<size_t>(std::max(0, size)), 0);
   }
 
   int getLocation(ShaderProgram &program) override {
-    auto programSoft = dynamic_cast<ShaderProgramSoft *>(&program);
-    return programSoft->getUniformLocation(name);
+    auto *programSoft = dynamic_cast<ShaderProgramSoft *>(&program);
+    return programSoft ? programSoft->getUniformLocation(name) : -1;
   }
 
   void bindProgram(ShaderProgram &program, int location) override {
-    auto programSoft = dynamic_cast<ShaderProgramSoft *>(&program);
-    programSoft->bindUniformBlockBuffer(buffer_.data(), buffer_.size(), location);
+    auto *programSoft = dynamic_cast<ShaderProgramSoft *>(&program);
+    if (programSoft) {
+      programSoft->bindUniformBlockBuffer(buffer_.data(), buffer_.size(), location);
+    }
   }
 
-  void setSubData(void *data, int len, int offset) override {
-    memcpy(buffer_.data() + offset, data, len);
+  void setSubData(const void *data, int len, int offset) override {
+    if (!data || len <= 0 || offset < 0 || static_cast<size_t>(offset + len) > buffer_.size()) {
+      return;
+    }
+    std::memcpy(buffer_.data() + offset, data, static_cast<size_t>(len));
   }
 
-  void setData(void *data, int len) override {
+  void setData(const void *data, int len) override {
     setSubData(data, len, 0);
   }
 
@@ -46,43 +54,40 @@ class UniformSamplerSoft : public UniformSampler {
       : UniformSampler(name, type, format) {
     switch (type) {
       case TextureType_2D:
-        switch (format) {
-          case TextureFormat_RGBA8:
-            sampler_ = std::make_shared<Sampler2DSoft<RGBA>>();
-            break;
-          case TextureFormat_FLOAT32:
-            sampler_ = std::make_shared<Sampler2DSoft<float>>();
-            break;
+        if (format == TextureFormat_RGBA8) {
+          sampler_ = std::make_shared<Sampler2DSoft<RGBA>>();
+        } else if (format == TextureFormat_FLOAT32) {
+          sampler_ = std::make_shared<Sampler2DSoft<float>>();
         }
         break;
       case TextureType_CUBE:
-        switch (format) {
-          case TextureFormat_RGBA8:
-            sampler_ = std::make_shared<SamplerCubeSoft<RGBA>>();
-            break;
-          case TextureFormat_FLOAT32:
-            sampler_ = std::make_shared<SamplerCubeSoft<float>>();
-            break;
+        if (format == TextureFormat_RGBA8) {
+          sampler_ = std::make_shared<SamplerCubeSoft<RGBA>>();
+        } else if (format == TextureFormat_FLOAT32) {
+          sampler_ = std::make_shared<SamplerCubeSoft<float>>();
         }
         break;
       default:
-        sampler_ = nullptr;
         break;
     }
   }
 
   int getLocation(ShaderProgram &program) override {
-    auto programSoft = dynamic_cast<ShaderProgramSoft *>(&program);
-    return programSoft->getUniformLocation(name);
+    auto *programSoft = dynamic_cast<ShaderProgramSoft *>(&program);
+    return programSoft ? programSoft->getUniformLocation(name) : -1;
   }
 
   void bindProgram(ShaderProgram &program, int location) override {
-    auto programSoft = dynamic_cast<ShaderProgramSoft *>(&program);
-    programSoft->bindUniformSampler(sampler_, location);
+    auto *programSoft = dynamic_cast<ShaderProgramSoft *>(&program);
+    if (programSoft) {
+      programSoft->bindUniformSampler(sampler_, location);
+    }
   }
 
   void setTexture(const std::shared_ptr<Texture> &tex) override {
-    sampler_->setTexture(tex);
+    if (sampler_ && tex) {
+      sampler_->setTexture(tex);
+    }
   }
 
  private:

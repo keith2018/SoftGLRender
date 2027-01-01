@@ -5,6 +5,7 @@
  */
 
 #include "QuadFilter.h"
+#include "Base/Logger.h"
 
 namespace SoftGL {
 namespace View {
@@ -17,41 +18,30 @@ QuadFilter::QuadFilter(int width, int height, const std::shared_ptr<Renderer> &r
   }
   width_ = width;
   height_ = height;
-
-  // quad mesh
-  quadMesh_.primitiveType = Primitive_TRIANGLE;
-  quadMesh_.primitiveCnt = 2;
-  quadMesh_.vertexes.push_back({{1.f, -1.f, 0.f}, {1.f, 0.f}});
-  quadMesh_.vertexes.push_back({{-1.f, -1.f, 0.f}, {0.f, 0.f}});
-  quadMesh_.vertexes.push_back({{1.f, 1.f, 0.f}, {1.f, 1.f}});
-  quadMesh_.vertexes.push_back({{-1.f, 1.f, 0.f}, {0.f, 1.f}});
-  quadMesh_.indices = {0, 1, 2, 1, 2, 3};
-  quadMesh_.InitVertexes();
-
-  quadMesh_.material = std::make_shared<Material>();
-  quadMesh_.material->materialObj = std::make_shared<MaterialObject>();
-  auto &materialObj = quadMesh_.material->materialObj;
-
-  // renderer
   renderer_ = renderer;
 
-  // fbo
+  // Build fullscreen quad geometry transiently
+  MeshData quadMesh;
+  quadMesh.primitiveType = Primitive_TRIANGLE;
+  quadMesh.primitiveCnt = 2;
+  quadMesh.vertexes.push_back({{1.f, -1.f, 0.f}, {1.f, 0.f}});
+  quadMesh.vertexes.push_back({{-1.f, -1.f, 0.f}, {0.f, 0.f}});
+  quadMesh.vertexes.push_back({{1.f, 1.f, 0.f}, {1.f, 1.f}});
+  quadMesh.vertexes.push_back({{-1.f, 1.f, 0.f}, {0.f, 1.f}});
+  quadMesh.indices = {0, 1, 2, 1, 2, 3};
+
   fbo_ = renderer_->createFrameBuffer(false);
+  vao_ = renderer_->createVertexArrayObject(quadMesh.makeVertexArray());
 
-  // vao
-  quadMesh_.vao = renderer_->createVertexArrayObject(quadMesh_);
-
-  // program
   auto program = renderer_->createShaderProgram();
-  bool success = shaderFunc(*program);
-  if (!success) {
-    LOGE("create shader program failed");
+  if (!shaderFunc(*program)) {
+    LOGE("QuadFilter: create shader program failed");
     return;
   }
-  materialObj->shaderProgram = program;
-  materialObj->shaderResources = std::make_shared<ShaderResources>();
+  shaderProgram_ = program;
+  shaderResources_ = std::make_shared<ShaderResources>();
 
-  // uniforms
+  // Uniforms
   MaterialTexType texType = MaterialTexType_QUAD_FILTER;
   const char *samplerName = Material::samplerName(texType);
   TextureDesc texDesc{};
@@ -63,24 +53,24 @@ QuadFilter::QuadFilter(int width, int height, const std::shared_ptr<Renderer> &r
   texDesc.useMipmaps = false;
   texDesc.multiSample = false;
   uniformTexIn_ = renderer_->createUniformSampler(samplerName, texDesc);
-  materialObj->shaderResources->samplers[texType] = uniformTexIn_;
+  shaderResources_->samplers[texType] = uniformTexIn_;
 
   uniformBlockFilter_ = renderer_->createUniformBlock("UniformsQuadFilter", sizeof(UniformsQuadFilter));
   uniformBlockFilter_->setData(&uniformFilter_, sizeof(UniformsQuadFilter));
-  materialObj->shaderResources->blocks[UniformBlock_QuadFilter] = uniformBlockFilter_;
+  shaderResources_->blocks[UniformBlock_QuadFilter] = uniformBlockFilter_;
 
-  // pipeline
-  materialObj->pipelineStates = renderer_->createPipelineStates({});
-
+  pipelineStates_ = renderer_->createPipelineStates({});
   initReady_ = true;
 }
 
 void QuadFilter::setTextures(std::shared_ptr<Texture> &texIn, std::shared_ptr<Texture> &texOut) {
+  if (!initReady_ || !texIn || !texOut) {
+    return;
+  }
   if (width_ != texIn->width || height_ != texIn->height) {
     LOGE("setTextures failed, texIn size not match");
     return;
   }
-
   if (width_ != texOut->width || height_ != texOut->height) {
     LOGE("setTextures failed, texOut size not match");
     return;
@@ -97,19 +87,18 @@ void QuadFilter::draw() {
   if (!initReady_) {
     return;
   }
-  auto &materialObj = quadMesh_.material->materialObj;
   ClearStates clearStates{};
   clearStates.colorFlag = true;
 
   renderer_->beginRenderPass(fbo_, clearStates);
   renderer_->setViewPort(0, 0, width_, height_);
-  renderer_->setVertexArrayObject(quadMesh_.vao);
-  renderer_->setShaderProgram(materialObj->shaderProgram);
-  renderer_->setShaderResources(materialObj->shaderResources);
-  renderer_->setPipelineStates(materialObj->pipelineStates);
+  renderer_->setVertexArrayObject(vao_);
+  renderer_->setShaderProgram(shaderProgram_);
+  renderer_->setShaderResources(shaderResources_);
+  renderer_->setPipelineStates(pipelineStates_);
   renderer_->draw();
   renderer_->endRenderPass();
 }
 
-}
-}
+}  // namespace View
+}  // namespace SoftGL

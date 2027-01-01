@@ -6,8 +6,19 @@
 
 #pragma once
 
+#include <cstdint>
 #include <fstream>
 #include "Logger.h"
+#include "Platform.h"
+
+#ifdef PLATFORM_WINDOWS
+#include <direct.h>
+#define SOFTGL_MKDIR(p) _mkdir(p)
+#else
+#include <sys/stat.h>
+#include <sys/types.h>
+#define SOFTGL_MKDIR(p) mkdir(p, 0755)
+#endif
 
 namespace SoftGL {
 
@@ -16,6 +27,24 @@ class FileUtils {
   static bool exists(const std::string &path) {
     std::ifstream file(path);
     return file.good();
+  }
+
+  static void createDirectories(const std::string &dirPath) {
+    size_t pos = (dirPath.size() >= 2 && dirPath[1] == ':') ? 2 : 0;
+    while (pos < dirPath.size() && (dirPath[pos] == '/' || dirPath[pos] == '\\')) {
+      pos++;
+    }
+    while (pos < dirPath.size()) {
+      size_t sep = dirPath.find_first_of("/\\", pos);
+      if (sep != pos) {
+        std::string sub = (sep == std::string::npos) ? dirPath : dirPath.substr(0, sep);
+        SOFTGL_MKDIR(sub.c_str());
+      }
+      if (sep == std::string::npos) {
+        break;
+      }
+      pos = sep + 1;
+    }
   }
 
   static std::vector<uint8_t> readBytes(const std::string &path) {

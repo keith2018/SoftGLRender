@@ -7,49 +7,55 @@
 #pragma once
 
 #include <glad/glad.h>
-#include "Viewer.h"
 #include "Config.h"
+#include "Render/OpenGL/OpenGLUtils.h"
 #include "Render/OpenGL/RendererOpenGL.h"
 #include "Render/OpenGL/ShaderProgramOpenGL.h"
-#include "Render/OpenGL/OpenGLUtils.h"
+#include "Viewer.h"
 
 namespace SoftGL {
 namespace View {
 
-#define CASE_CREATE_SHADER_GL(shading, source) case shading: \
-  return programGL->compileAndLinkFile(SHADER_GLSL_DIR + #source + ".vert", \
-                                       SHADER_GLSL_DIR + #source + ".frag")
+#define CASE_CREATE_SHADER_GL(shading, source)                                \
+  case shading:                                                               \
+    return programGL->compileAndLinkFile(SHADER_GLSL_DIR + #source + ".vert", \
+                                         SHADER_GLSL_DIR + #source + ".frag")
 
 class ViewerOpenGL : public Viewer {
  public:
-  ViewerOpenGL(Config &config, Camera &camera) : Viewer(config, camera) {
-    GL_CHECK(glGenFramebuffers(1, &fbo_in_));
-    GL_CHECK(glGenFramebuffers(1, &fbo_out_));
-  }
+  ViewerOpenGL(Config &config, Camera &camera) : Viewer(config, camera) {}
 
-  void configRenderer() override {
-    // disabled
-    config_.reverseZ = false;
-
-    camera_->setReverseZ(config_.reverseZ);
-    cameraDepth_->setReverseZ(config_.reverseZ);
+  ~ViewerOpenGL() override {
+    releaseBlitFbos();
+    Viewer::destroy();
   }
 
   int swapBuffer() override {
+    if (!texColorMain_) {
+      return outTexId_;
+    }
     int width = texColorMain_->width;
     int height = texColorMain_->height;
 
     if (texColorMain_->multiSample) {
+      if (fbo_in_ == 0) {
+        GL_CHECK(glGenFramebuffers(1, &fbo_in_));
+      }
+      if (fbo_out_ == 0) {
+        GL_CHECK(glGenFramebuffers(1, &fbo_out_));
+      }
+
       GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, fbo_in_));
       GL_CHECK(glFramebufferTexture2D(GL_FRAMEBUFFER,
                                       GL_COLOR_ATTACHMENT0,
                                       GL_TEXTURE_2D_MULTISAMPLE,
-                                      texColorMain_->getId(),
+                                      static_cast<GLuint>(texColorMain_->getId()),
                                       0));
 
-      GL_CHECK(glBindTexture(GL_TEXTURE_2D, outTexId_));
+      GL_CHECK(glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(outTexId_)));
       GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, fbo_out_));
-      GL_CHECK(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, outTexId_, 0));
+      GL_CHECK(glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                      static_cast<GLuint>(outTexId_), 0));
 
       GL_CHECK(glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo_in_));
       GL_CHECK(glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_out_));
@@ -58,6 +64,7 @@ class ViewerOpenGL : public Viewer {
                                  0, 0, width, height,
                                  GL_COLOR_BUFFER_BIT,
                                  GL_NEAREST));
+      GL_CHECK(glBindFramebuffer(GL_FRAMEBUFFER, 0));
       return outTexId_;
     }
 
@@ -65,10 +72,8 @@ class ViewerOpenGL : public Viewer {
   }
 
   void destroy() override {
+    releaseBlitFbos();
     Viewer::destroy();
-
-    GL_CHECK(glDeleteFramebuffers(1, &fbo_in_));
-    GL_CHECK(glDeleteFramebuffers(1, &fbo_out_));
   }
 
   std::shared_ptr<Renderer> createRenderer() override {
@@ -81,6 +86,9 @@ class ViewerOpenGL : public Viewer {
 
   bool loadShaders(ShaderProgram &program, ShadingModel shading) override {
     auto *programGL = dynamic_cast<ShaderProgramOpenGL *>(&program);
+    if (!programGL) {
+      return false;
+    }
     switch (shading) {
       CASE_CREATE_SHADER_GL(Shading_BaseColor, BasicGLSL);
       CASE_CREATE_SHADER_GL(Shading_BlinnPhong, BlinnPhongGLSL);
@@ -92,8 +100,23 @@ class ViewerOpenGL : public Viewer {
       default:
         break;
     }
-
     return false;
+  }
+
+ private:
+  void releaseBlitFbos() {
+    if (fbo_in_ != 0) {
+      if (glDeleteFramebuffers) {
+        GL_CHECK(glDeleteFramebuffers(1, &fbo_in_));
+      }
+      fbo_in_ = 0;
+    }
+    if (fbo_out_ != 0) {
+      if (glDeleteFramebuffers) {
+        GL_CHECK(glDeleteFramebuffers(1, &fbo_out_));
+      }
+      fbo_out_ = 0;
+    }
   }
 
  private:
@@ -101,5 +124,5 @@ class ViewerOpenGL : public Viewer {
   GLuint fbo_out_ = 0;
 };
 
-}
-}
+}  // namespace View
+}  // namespace SoftGL

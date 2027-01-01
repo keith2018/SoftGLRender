@@ -6,37 +6,37 @@
 
 #pragma once
 
-#include "Viewer.h"
 #include "Render/OpenGL/OpenGLUtils.h"
 #include "Render/Software/RendererSoft.h"
 #include "Render/Software/TextureSoft.h"
 #include "Shader/Software/ShaderSoft.h"
+#include "Viewer.h"
 
 namespace SoftGL {
 namespace View {
 
-#define CASE_CREATE_SHADER_SOFT(shading, source) case shading: \
-  return programSoft->SetShaders(std::make_shared<source::VS>(), std::make_shared<source::FS>())
+#define CASE_CREATE_SHADER_SOFT(shading, source) \
+  case shading:                                  \
+    return programSoft->SetShaders(std::make_shared<source::VS>(), std::make_shared<source::FS>())
 
 class ViewerSoftware : public Viewer {
  public:
   ViewerSoftware(Config &config, Camera &camera) : Viewer(config, camera) {}
-
-  void configRenderer() override {
-    camera_->setReverseZ(config_.reverseZ);
-    cameraDepth_->setReverseZ(config_.reverseZ);
-  }
+  ~ViewerSoftware() override { Viewer::destroy(); }
 
   int swapBuffer() override {
     auto *texOut = dynamic_cast<TextureSoft<RGBA> *>(texColorMain_.get());
+    if (!texOut) {
+      return outTexId_;
+    }
     auto buffer = texOut->getImage().getBuffer()->buffer;
     GL_CHECK(glBindTexture(GL_TEXTURE_2D, outTexId_));
     GL_CHECK(glTexSubImage2D(GL_TEXTURE_2D,
                              0,
                              0,
                              0,
-                             (int) buffer->getWidth(),
-                             (int) buffer->getHeight(),
+                             static_cast<GLsizei>(buffer->getWidth()),
+                             static_cast<GLsizei>(buffer->getHeight()),
                              GL_RGBA,
                              GL_UNSIGNED_BYTE,
                              buffer->getRawDataPtr()));
@@ -53,6 +53,9 @@ class ViewerSoftware : public Viewer {
 
   bool loadShaders(ShaderProgram &program, ShadingModel shading) override {
     auto *programSoft = dynamic_cast<ShaderProgramSoft *>(&program);
+    if (!programSoft) {
+      return false;
+    }
     switch (shading) {
       CASE_CREATE_SHADER_SOFT(Shading_BaseColor, ShaderBasic);
       CASE_CREATE_SHADER_SOFT(Shading_BlinnPhong, ShaderBlinnPhong);
@@ -64,10 +67,9 @@ class ViewerSoftware : public Viewer {
       default:
         break;
     }
-
     return false;
   }
 };
 
-}
-}
+}  // namespace View
+}  // namespace SoftGL

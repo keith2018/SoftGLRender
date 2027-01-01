@@ -6,9 +6,10 @@
 
 #pragma once
 
+#include <cstdint>
 #include <glad/glad.h>
-#include "Render/Vertex.h"
 #include "Render/OpenGL/OpenGLUtils.h"
+#include "Render/Vertex.h"
 
 namespace SoftGL {
 
@@ -19,35 +20,40 @@ class VertexArrayObjectOpenGL : public VertexArrayObject {
       return;
     }
     indicesCnt_ = vertexArr.indexBufferLength / sizeof(int32_t);
+    vertexBufferLength_ = vertexArr.vertexesBufferLength;
 
-    // vao
     GL_CHECK(glGenVertexArrays(1, &vao_));
     GL_CHECK(glBindVertexArray(vao_));
 
-    // vbo
     GL_CHECK(glGenBuffers(1, &vbo_));
     GL_CHECK(glBindBuffer(GL_ARRAY_BUFFER, vbo_));
     GL_CHECK(glBufferData(GL_ARRAY_BUFFER,
-                          vertexArr.vertexesBufferLength,
+                          static_cast<GLsizeiptr>(vertexArr.vertexesBufferLength),
                           vertexArr.vertexesBuffer,
                           GL_STATIC_DRAW));
 
-    for (int i = 0; i < vertexArr.vertexesDesc.size(); i++) {
-      auto &desc = vertexArr.vertexesDesc[i];
-      GL_CHECK(glVertexAttribPointer(i, desc.size, GL_FLOAT, GL_FALSE, desc.stride, (void *) desc.offset));
-      GL_CHECK(glEnableVertexAttribArray(i));
+    for (size_t i = 0; i < vertexArr.vertexesDesc.size(); i++) {
+      const auto &desc = vertexArr.vertexesDesc[i];
+      GL_CHECK(glVertexAttribPointer(static_cast<GLuint>(i),
+                                     static_cast<GLint>(desc.size),
+                                     GL_FLOAT,
+                                     GL_FALSE,
+                                     static_cast<GLsizei>(desc.stride),
+                                     reinterpret_cast<const void *>(desc.offset)));
+      GL_CHECK(glEnableVertexAttribArray(static_cast<GLuint>(i)));
     }
 
-    // ebo
     GL_CHECK(glGenBuffers(1, &ebo_));
     GL_CHECK(glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo_));
     GL_CHECK(glBufferData(GL_ELEMENT_ARRAY_BUFFER,
-                          vertexArr.indexBufferLength,
+                          static_cast<GLsizeiptr>(vertexArr.indexBufferLength),
                           vertexArr.indexBuffer,
                           GL_STATIC_DRAW));
+
+    GL_CHECK(glBindVertexArray(0));
   }
 
-  ~VertexArrayObjectOpenGL() {
+  ~VertexArrayObjectOpenGL() override {
     if (vbo_) {
       GL_CHECK(glDeleteBuffers(1, &vbo_));
     }
@@ -59,13 +65,21 @@ class VertexArrayObjectOpenGL : public VertexArrayObject {
     }
   }
 
-  void updateVertexData(void *data, size_t length) override {
+  void updateVertexData(const void *data, size_t length) override {
+    if (!vbo_ || !data || length == 0) {
+      return;
+    }
     GL_CHECK(glBindBuffer(GL_ARRAY_BUFFER, vbo_));
-    GL_CHECK(glBufferData(GL_ARRAY_BUFFER, length, data, GL_STATIC_DRAW));
+    if (length <= vertexBufferLength_) {
+      GL_CHECK(glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(length), data));
+    } else {
+      vertexBufferLength_ = length;
+      GL_CHECK(glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(length), data, GL_DYNAMIC_DRAW));
+    }
   }
 
   int getId() const override {
-    return (int) vao_;
+    return static_cast<int>(vao_);
   }
 
   inline void bind() const {
@@ -82,6 +96,7 @@ class VertexArrayObjectOpenGL : public VertexArrayObject {
   GLuint vao_ = 0;
   GLuint vbo_ = 0;
   GLuint ebo_ = 0;
+  size_t vertexBufferLength_ = 0;
   size_t indicesCnt_ = 0;
 };
 

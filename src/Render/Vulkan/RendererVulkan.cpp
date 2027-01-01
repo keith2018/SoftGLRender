@@ -4,38 +4,47 @@
  *
  */
 
+#include <cstdint>
 #include "RendererVulkan.h"
+#include <algorithm>
 #include "Base/Logger.h"
 #include "TextureVulkan.h"
-#include "VertexVulkan.h"
 #include "UniformVulkan.h"
-#include "VulkanUtils.h"
+#include "VertexVulkan.h"
 
 namespace SoftGL {
 
+bool RendererVulkan::isAvailable() {
+  return VKContext::isRuntimeAvailable();
+}
+
 bool RendererVulkan::create() {
-  bool success = false;
 #ifdef DEBUG
-  success = vkCtx_.create(true);
+  bool debugOutput = true;
 #else
-  success = vkCtx_.create(false);
+  bool debugOutput = false;
 #endif
-  if (success) {
-    device_ = vkCtx_.device();
+  if (!vkCtx_.create(debugOutput)) {
+    return false;
   }
-  return success;
+
+  const auto &features = vkCtx_.getPhysicalDeviceFeatures();
+  caps_.reverseZ = true;
+  caps_.depthZeroToOne = true;
+  caps_.wideLines = (features.wideLines == VK_TRUE);
+  caps_.wireframe = (features.fillModeNonSolid == VK_TRUE);
+  return true;
 }
 
 void RendererVulkan::destroy() {
   vkCtx_.destroy();
 }
 
-// framebuffer
+// resources
 std::shared_ptr<FrameBuffer> RendererVulkan::createFrameBuffer(bool offscreen) {
   return std::make_shared<FrameBufferVulkan>(vkCtx_, offscreen);
 }
 
-// texture
 std::shared_ptr<Texture> RendererVulkan::createTexture(const TextureDesc &desc) {
   switch (desc.type) {
     case TextureType_2D:
@@ -45,22 +54,18 @@ std::shared_ptr<Texture> RendererVulkan::createTexture(const TextureDesc &desc) 
   return nullptr;
 }
 
-// vertex
 std::shared_ptr<VertexArrayObject> RendererVulkan::createVertexArrayObject(const VertexArray &vertexArray) {
   return std::make_shared<VertexArrayObjectVulkan>(vkCtx_, vertexArray);
 }
 
-// shader program
 std::shared_ptr<ShaderProgram> RendererVulkan::createShaderProgram() {
   return std::make_shared<ShaderProgramVulkan>(vkCtx_);
 }
 
-// pipeline states
 std::shared_ptr<PipelineStates> RendererVulkan::createPipelineStates(const RenderStates &renderStates) {
   return std::make_shared<PipelineStatesVulkan>(vkCtx_, renderStates);
 }
 
-// uniform
 std::shared_ptr<UniformBlock> RendererVulkan::createUniformBlock(const std::string &name, int size) {
   return std::make_shared<UniformBlockVulkan>(vkCtx_, name, size);
 }
@@ -70,138 +75,157 @@ std::shared_ptr<UniformSampler> RendererVulkan::createUniformSampler(const std::
 }
 
 // pipeline
-void RendererVulkan::beginRenderPass(std::shared_ptr<FrameBuffer> &frameBuffer, const ClearStates &states) {
+void RendererVulkan::beginFrame() {
+  if (inFrame_) {
+    return;
+  }
+  inFrame_ = true;
+  semaphoresWait_.clear();
+  semaphoresSignal_.clear();
+  drawCmd_ = vkCtx_.beginFrame();
+}
+
+void RendererVulkan::endFrame() {
+  if (!inFrame_) {
+    return;
+  }
+  vkCtx_.endFrame(semaphoresWait_, semaphoresSignal_);
+  drawCmd_ = VK_NULL_HANDLE;
+  inFrame_ = false;
+  autoFrame_ = false;
+}
+
+void RendererVulkan::beginRenderPass(const std::shared_ptr<FrameBuffer> &frameBuffer, const ClearStates &states) {
   if (!frameBuffer) {
     return;
   }
 
-  fbo_ = dynamic_cast<FrameBufferVulkan *>(frameBuffer.get());
-  if (!fbo_->create(states)) {
-    LOGE("VulkanRenderer init framebuffer failed");
+  // Allow standalone beginRenderPass()/endRenderPass() calls outside an explicit frame (e.g. IBL precompute)
+  if (!inFrame_) {
+    beginFrame();
+    autoFrame_ = true;
   }
 
-  // clear operation controlled by render pass load op
+  fbo_ = dynamic_cast<FrameBufferVulkan *>(frameBuffer.get());
+  if (!fbo_ || !fbo_->create(states)) {
+    LOGE("RendererVulkan init framebuffer failed");
+    return;
+  }
+
   clearValues_.clear();
   if (fbo_->isColorReady()) {
-    VkClearValue colorClear;
-    colorClear.color = {states.clearColor.r, states.clearColor.g, states.clearColor.b, states.clearColor.a};
+    VkClearValue colorClear{};
+    colorClear.color = {{states.clearColor.r, states.clearColor.g, states.clearColor.b, states.clearColor.a}};
     clearValues_.push_back(colorClear);
   }
   if (fbo_->isDepthReady()) {
-    VkClearValue depthClear;
+    VkClearValue depthClear{};
     depthClear.depthStencil = {states.clearDepth, 0};
     clearValues_.push_back(depthClear);
   }
 
-  commandBuffer_ = vkCtx_.beginCommands();
-  drawCmd_ = commandBuffer_->cmdBuffer;
-
-  // transition attachments layout
   fbo_->transitionLayoutBeginPass(drawCmd_);
 
-  // render pass
   VkRenderPassBeginInfo renderPassInfo{};
   renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
   renderPassInfo.renderPass = fbo_->getRenderPass();
   renderPassInfo.framebuffer = fbo_->getVkFramebuffer();
   renderPassInfo.renderArea.offset = {0, 0};
   renderPassInfo.renderArea.extent = {fbo_->width(), fbo_->height()};
-  renderPassInfo.clearValueCount = clearValues_.size();
+  renderPassInfo.clearValueCount = static_cast<uint32_t>(clearValues_.size());
   renderPassInfo.pClearValues = clearValues_.data();
 
   vkCmdBeginRenderPass(drawCmd_, &renderPassInfo, VK_SUBPASS_CONTENTS_INLINE);
 }
 
 void RendererVulkan::setViewPort(int x, int y, int width, int height) {
-  viewport_.x = (float) x;
-  viewport_.y = (float) y;
-  viewport_.width = (float) width;
-  viewport_.height = (float) height;
+  viewport_.x = static_cast<float>(x);
+  viewport_.y = static_cast<float>(y);
+  viewport_.width = static_cast<float>(width);
+  viewport_.height = static_cast<float>(height);
   viewport_.minDepth = 0.f;
   viewport_.maxDepth = 1.f;
 
-  scissor_.extent.width = width;
-  scissor_.extent.height = height;
+  scissor_.offset = {x, y};
+  scissor_.extent = {static_cast<uint32_t>(std::max(0, width)),
+                     static_cast<uint32_t>(std::max(0, height))};
 }
 
-void RendererVulkan::setVertexArrayObject(std::shared_ptr<VertexArrayObject> &vao) {
-  if (!vao) {
-    return;
-  }
-
-  vao_ = dynamic_cast<VertexArrayObjectVulkan *>(vao.get());
+void RendererVulkan::setVertexArrayObject(const std::shared_ptr<VertexArrayObject> &vao) {
+  vao_ = vao ? dynamic_cast<VertexArrayObjectVulkan *>(vao.get()) : nullptr;
 }
 
-void RendererVulkan::setShaderProgram(std::shared_ptr<ShaderProgram> &program) {
-  shaderProgram_ = dynamic_cast<ShaderProgramVulkan *>(program.get());
+void RendererVulkan::setShaderProgram(const std::shared_ptr<ShaderProgram> &program) {
+  shaderProgram_ = program ? dynamic_cast<ShaderProgramVulkan *>(program.get()) : nullptr;
 }
 
-void RendererVulkan::setShaderResources(std::shared_ptr<ShaderResources> &resources) {
-  if (!resources) {
-    return;
-  }
-
-  if (shaderProgram_) {
-    shaderProgram_->beginBindUniforms(commandBuffer_);
-    shaderProgram_->bindResources(*resources);
-    shaderProgram_->endBindUniforms();
-  }
+void RendererVulkan::setShaderResources(const std::shared_ptr<ShaderResources> &resources) {
+  shaderResources_ = resources.get();
 }
 
-void RendererVulkan::setPipelineStates(std::shared_ptr<PipelineStates> &states) {
-  pipelineStates_ = dynamic_cast<PipelineStatesVulkan *>(states.get());
-  pipelineStates_->create(vao_->getVertexInputInfo(), shaderProgram_, fbo_->getRenderPass(), fbo_->getSampleCount());
+void RendererVulkan::setPipelineStates(const std::shared_ptr<PipelineStates> &states) {
+  pipelineStates_ = states ? dynamic_cast<PipelineStatesVulkan *>(states.get()) : nullptr;
 }
 
 void RendererVulkan::draw() {
-  // pipeline
-  vkCmdBindPipeline(drawCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineStates_->getGraphicsPipeline());
+  if (!fbo_ || !vao_ || !shaderProgram_ || !pipelineStates_ || drawCmd_ == VK_NULL_HANDLE) {
+    return;
+  }
 
-  // viewport & scissor
+  // Resolve pipeline & descriptors at draw time so set*() call order never matters
+  auto pipeline = pipelineStates_->getOrCreate(*vao_, *shaderProgram_,
+                                               fbo_->getRenderPass(),
+                                               fbo_->getSampleCount(),
+                                               fbo_->isColorReady());
+
+  vkCmdBindPipeline(drawCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.graphicsPipeline);
   vkCmdSetViewport(drawCmd_, 0, 1, &viewport_);
   vkCmdSetScissor(drawCmd_, 0, 1, &scissor_);
 
-  // vertex buffer
   VkBuffer vertexBuffers[] = {vao_->getVertexBuffer()};
   VkDeviceSize offsets[] = {0};
   vkCmdBindVertexBuffers(drawCmd_, 0, 1, vertexBuffers, offsets);
-
-  // index buffer
   vkCmdBindIndexBuffer(drawCmd_, vao_->getIndexBuffer(), 0, VK_INDEX_TYPE_UINT32);
 
-  // descriptor sets
-  auto &descriptorSets = shaderProgram_->getVkDescriptorSet();
-  vkCmdBindDescriptorSets(drawCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineStates_->getGraphicsPipelineLayout(),
-                          0, descriptorSets.size(), descriptorSets.data(), 0, nullptr);
+  if (shaderResources_) {
+    VkDescriptorSet descSet = shaderProgram_->buildDescriptorSet(*shaderResources_);
+    vkCmdBindDescriptorSets(drawCmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.pipelineLayout,
+                            0, 1, &descSet, 0, nullptr);
+  }
 
-  // draw
   vkCmdDrawIndexed(drawCmd_, vao_->getIndicesCnt(), 1, 0, 0, 0);
 }
 
 void RendererVulkan::endRenderPass() {
-  vkCmdEndRenderPass(drawCmd_);
+  if (!fbo_ || drawCmd_ == VK_NULL_HANDLE) {
+    return;
+  }
 
-  // transition attachments layout
+  vkCmdEndRenderPass(drawCmd_);
   fbo_->transitionLayoutEndPass(drawCmd_);
 
-  // semaphores from attachments
-  semaphoresWait_ = fbo_->getAttachmentsSemaphoresWait();
-  semaphoresSignal_ = fbo_->getAttachmentsSemaphoresSignal();
-
-  // semaphores from last pass
-  if (lastPassSemaphore_ != VK_NULL_HANDLE) {
-    semaphoresWait_.push_back(lastPassSemaphore_);
+  // Collect attachment interop semaphores for the frame submit (deduplicated)
+  for (VkSemaphore s : fbo_->getAttachmentsSemaphoresWait()) {
+    if (std::find(semaphoresWait_.begin(), semaphoresWait_.end(), s) == semaphoresWait_.end()) {
+      semaphoresWait_.push_back(s);
+    }
   }
-  if (commandBuffer_->semaphore != VK_NULL_HANDLE) {
-    semaphoresSignal_.push_back(commandBuffer_->semaphore);
+  for (VkSemaphore s : fbo_->getAttachmentsSemaphoresSignal()) {
+    if (std::find(semaphoresSignal_.begin(), semaphoresSignal_.end(), s) == semaphoresSignal_.end()) {
+      semaphoresSignal_.push_back(s);
+    }
   }
 
-  vkCtx_.endCommands(commandBuffer_, semaphoresWait_, semaphoresSignal_);
-  lastPassSemaphore_ = commandBuffer_->semaphore;
+  fbo_ = nullptr;
+  if (autoFrame_) {
+    endFrame();
+  }
 }
 
 void RendererVulkan::waitIdle() {
-  VK_CHECK(vkQueueWaitIdle(vkCtx_.getGraphicsQueue()));
+  if (vkCtx_.getGraphicsQueue() != VK_NULL_HANDLE) {
+    VK_CHECK(vkQueueWaitIdle(vkCtx_.getGraphicsQueue()));
+  }
 }
 
 }

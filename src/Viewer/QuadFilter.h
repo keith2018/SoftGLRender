@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <functional>
+#include <memory>
 #include "Render/Renderer.h"
 #include "Model.h"
 
@@ -26,14 +28,17 @@ class QuadFilter {
   int height_ = 0;
   bool initReady_ = false;
 
-  ModelMesh quadMesh_;
   std::shared_ptr<Renderer> renderer_;
   std::shared_ptr<FrameBuffer> fbo_;
+  std::shared_ptr<VertexArrayObject> vao_;
+  std::shared_ptr<ShaderProgram> shaderProgram_;
+  std::shared_ptr<ShaderResources> shaderResources_;
+  std::shared_ptr<PipelineStates> pipelineStates_;
 
   UniformsQuadFilter uniformFilter_{};
   std::shared_ptr<UniformBlock> uniformBlockFilter_;
   std::shared_ptr<UniformSampler> uniformTexIn_;
 };
 
-}
-}
+}  // namespace View
+}  // namespace SoftGL

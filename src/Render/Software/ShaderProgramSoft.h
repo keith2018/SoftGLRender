@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <vector>
 #include "Base/UUID.h"
 #include "Render/ShaderProgram.h"
@@ -54,13 +55,15 @@ class ShaderProgramSoft : public ShaderProgram {
     return true;
   }
 
-  inline void bindVertexAttributes(void *ptr) {
-    vertexShader_->bindShaderAttributes(ptr);
+  inline void bindVertexAttributes(const void *ptr) {
+    vertexShader_->bindShaderAttributes(const_cast<void *>(ptr));
   }
 
-  inline void bindUniformBlockBuffer(void *data, size_t len, int binding) {
+  inline void bindUniformBlockBuffer(const void *data, size_t len, int binding) {
     int offset = vertexShader_->GetUniformOffset(binding);
-    memcpy(uniformBuffer_.get() + offset, data, len);
+    if (offset >= 0) {
+      memcpy(uniformBuffer_.get() + offset, data, len);
+    }
   }
 
   inline void bindUniformSampler(std::shared_ptr<SamplerSoft> &sampler, int binding) {
@@ -97,9 +100,21 @@ class ShaderProgramSoft : public ShaderProgram {
     fragmentShader_->prepareExecMain();
   }
 
+  inline bool supportsQuadShading() const {
+    return fragmentShader_->supportsQuadShading();
+  }
+
   inline void execFragmentShader() {
-    fragmentShader_->setupSamplerDerivative();
     fragmentShader_->shaderMain();
+  }
+
+  inline void execFragmentQuad(void *const varyings[4],
+                               const glm::vec4 fragCoords[4],
+                               bool frontFacing,
+                               uint8_t activeMask,
+                               glm::vec4 outColors[4],
+                               bool outDiscard[4]) {
+    fragmentShader_->shaderMainQuad(varyings, fragCoords, frontFacing, activeMask, outColors, outDiscard);
   }
 
   inline std::shared_ptr<ShaderProgramSoft> clone() const {

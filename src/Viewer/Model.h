@@ -6,11 +6,14 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
-#include <unordered_map>
+#include <vector>
 
 #include "Base/Geometry.h"
+#include "Base/UUID.h"
+#include "Render/PipelineStates.h"
 #include "Render/Vertex.h"
 #include "Material.h"
 
@@ -24,105 +27,102 @@ struct Vertex {
   glm::vec3 a_tangent;
 };
 
-struct ModelVertexes : VertexArray {
-  PrimitiveType primitiveType;
+// Pure CPU mesh geometry + material reference (holds zero GPU handles and no cached raw pointers)
+struct MeshData {
+  int id = UUID<MeshData>().get();
+
+  PrimitiveType primitiveType = Primitive_TRIANGLE;
   size_t primitiveCnt = 0;
   std::vector<Vertex> vertexes;
   std::vector<int32_t> indices;
 
-  std::shared_ptr<VertexArrayObject> vao = nullptr;
-
-  void UpdateVertexes() const {
-    if (vao) {
-      vao->updateVertexData(vertexesBuffer, vertexesBufferLength);
-    }
-  };
-
-  void InitVertexes() {
-    vertexSize = sizeof(Vertex);
-
-    vertexesDesc.resize(4);
-    vertexesDesc[0] = {3, sizeof(Vertex), offsetof(Vertex, a_position)};
-    vertexesDesc[1] = {2, sizeof(Vertex), offsetof(Vertex, a_texCoord)};
-    vertexesDesc[2] = {3, sizeof(Vertex), offsetof(Vertex, a_normal)};
-    vertexesDesc[3] = {3, sizeof(Vertex), offsetof(Vertex, a_tangent)};
-
-    vertexesBuffer = vertexes.empty() ? nullptr : (uint8_t *) &vertexes[0];
-    vertexesBufferLength = vertexes.size() * sizeof(Vertex);
-
-    indexBuffer = indices.empty() ? nullptr : &indices[0];
-    indexBufferLength = indices.size() * sizeof(int32_t);
-  }
-};
-
-struct ModelBase : ModelVertexes {
   BoundingBox aabb{};
   std::shared_ptr<Material> material = nullptr;
 
-  virtual void resetStates() {
-    vao = nullptr;
-    if (material) {
-      material->resetStates();
+  // Monotonic counter bumped when vertexes are mutated in-place (e.g. moving point light)
+  uint64_t vertexVersion = 0;
+
+  MeshData() = default;
+  MeshData(const MeshData &rhs)
+      : id(UUID<MeshData>().get()),
+        primitiveType(rhs.primitiveType),
+        primitiveCnt(rhs.primitiveCnt),
+        vertexes(rhs.vertexes),
+        indices(rhs.indices),
+        aabb(rhs.aabb),
+        material(rhs.material),
+        vertexVersion(rhs.vertexVersion) {}
+  MeshData(MeshData &&rhs) noexcept = default;
+
+  MeshData &operator=(const MeshData &rhs) {
+    if (this != &rhs) {
+      id = UUID<MeshData>().get();
+      primitiveType = rhs.primitiveType;
+      primitiveCnt = rhs.primitiveCnt;
+      vertexes = rhs.vertexes;
+      indices = rhs.indices;
+      aabb = rhs.aabb;
+      material = rhs.material;
+      vertexVersion = rhs.vertexVersion;
     }
+    return *this;
   }
-};
+  MeshData &operator=(MeshData &&rhs) noexcept = default;
 
-struct ModelPoints : ModelBase {
-};
+  void markVertexesDirty() {
+    ++vertexVersion;
+  }
 
-struct ModelLines : ModelBase {
-};
-
-struct ModelMesh : ModelBase {
+  // Construct a transient VertexArray view on demand (never stores dangling pointers)
+  VertexArray makeVertexArray() const {
+    VertexArray va{};
+    va.vertexSize = sizeof(Vertex);
+    va.vertexesDesc = {
+        {3, sizeof(Vertex), offsetof(Vertex, a_position)},
+        {2, sizeof(Vertex), offsetof(Vertex, a_texCoord)},
+        {3, sizeof(Vertex), offsetof(Vertex, a_normal)},
+        {3, sizeof(Vertex), offsetof(Vertex, a_tangent)},
+    };
+    va.vertexesBuffer = vertexes.empty()
+                            ? nullptr
+                            : const_cast<uint8_t *>(reinterpret_cast<const uint8_t *>(vertexes.data()));
+    va.vertexesBufferLength = vertexes.size() * sizeof(Vertex);
+    va.indexBuffer = indices.empty() ? nullptr : const_cast<int32_t *>(indices.data());
+    va.indexBufferLength = indices.size() * sizeof(int32_t);
+    return va;
+  }
 };
 
 struct ModelNode {
   glm::mat4 transform = glm::mat4(1.f);
-  std::vector<ModelMesh> meshes;
+  std::vector<MeshData> meshes;
   std::vector<ModelNode> children;
 };
 
+// Pure CPU 3D model asset (backend-agnostic)
 struct Model {
+  int id = UUID<Model>().get();
   std::string resourcePath;
 
   ModelNode rootNode;
+  std::vector<std::shared_ptr<Material>> materials;
   BoundingBox rootAABB;
 
   size_t meshCnt = 0;
   size_t primitiveCnt = 0;
   size_t vertexCnt = 0;
 
-  glm::mat4 centeredTransform;
-
-  void resetStates() {
-    resetNodeStates(rootNode);
-  }
-
-  void resetNodeStates(ModelNode &node) {
-    for (auto &mesh : node.meshes) {
-      mesh.resetStates();
-    }
-    for (auto &childNode : node.children) {
-      resetNodeStates(childNode);
-    }
-  }
+  glm::mat4 centeredTransform = glm::mat4(1.f);
 };
 
+// Pure CPU scene container consumed read-only by any Viewer backend
 struct DemoScene {
   std::shared_ptr<Model> model;
-  ModelLines worldAxis;
-  ModelPoints pointLight;
-  ModelMesh floor;
-  ModelMesh skybox;
-
-  void resetStates() {
-    if (model) { model->resetStates(); }
-    worldAxis.resetStates();
-    pointLight.resetStates();
-    floor.resetStates();
-    skybox.resetStates();
-  }
+  MeshData worldAxis;
+  MeshData pointLight;
+  MeshData floor;
+  MeshData skybox;
 };
 
-}
-}
+}  // namespace View
+}  // namespace SoftGL

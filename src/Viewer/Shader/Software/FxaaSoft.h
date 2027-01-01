@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include "Render/Software/ShaderProgramSoft.h"
 
 namespace SoftGL {
@@ -74,195 +75,181 @@ class FS : public ShaderFXAA {
 #define ITERATIONS 12
 #define SUBPIXEL_QUALITY 0.75f
 
-  static float rgb2luma(glm::vec3 rgb) {
-    return glm::dot(rgb, glm::vec3(0.299, 0.587, 0.114));
+  static inline float rgb2luma(glm::vec3 rgb) {
+    return glm::dot(rgb, glm::vec3(0.299f, 0.587f, 0.114f));
   }
 
-  glm::vec3 fxaa() {
-    glm::vec2 inverseScreenSize = glm::vec2(1.0) / u->u_screenSize;
-    glm::vec3 colorCenter = texture(u->u_screenTexture, v->v_texCoord);
+  static inline float rgba8Luma(RGBA c) {
+    return (0.299f * (float) c.r + 0.587f * (float) c.g + 0.114f * (float) c.b) * kInv255;
+  }
 
-    // Luma at the current fragment
-    float lumaCenter = rgb2luma(colorCenter);
+  bool supportsQuadShading() const override { return true; }
 
-    // Luma at the four direct neighbours of the current fragment.
-    float lumaDown = rgb2luma(textureLodOffset(u->u_screenTexture, v->v_texCoord, 0.f, glm::ivec2(0, -1)));
-    float lumaUp = rgb2luma(textureLodOffset(u->u_screenTexture, v->v_texCoord, 0.f, glm::ivec2(0, 1)));
-    float lumaLeft = rgb2luma(textureLodOffset(u->u_screenTexture, v->v_texCoord, 0.f, glm::ivec2(-1, 0)));
-    float lumaRight = rgb2luma(textureLodOffset(u->u_screenTexture, v->v_texCoord, 0.f, glm::ivec2(1, 0)));
+  glm::vec3 fxaaAt(const glm::vec2 &texCoord) const {
+    glm::vec2 inverseScreenSize = glm::vec2(1.0f) / u->u_screenSize;
+    const Buffer<RGBA> *buf = u->u_screenTexture->getImage()->levels[0]->buffer.get();
+    const int w = (int) buf->getWidth();
+    const int h = (int) buf->getHeight();
+    const float fx = texCoord.x * (float) w - 0.5f;
+    const float fy = texCoord.y * (float) h - 0.5f;
+    const int ix = (int) std::round(fx);
+    const int iy = (int) std::round(fy);
+    const bool directTexel = buf->isLinear() &&
+                             ix >= 1 && ix + 1 < w && iy >= 1 && iy + 1 < h &&
+                             std::fabs(fx - (float) ix) < 1e-4f && std::fabs(fy - (float) iy) < 1e-4f;
 
-    // Find the maximum and minimum luma around the current fragment.
+    glm::vec3 colorCenter;
+    float lumaCenter, lumaDown, lumaUp, lumaLeft, lumaRight;
+    if (directTexel) {
+      const RGBA *data = buf->getRawDataPtr();
+      size_t stride = buf->getInnerWidth();
+      const RGBA *rowC = data + (size_t) iy * stride + ix;
+      colorCenter = glm::vec3(simdRgba8ToVec4(rowC[0]));
+      lumaCenter = rgb2luma(colorCenter);
+      lumaDown = rgba8Luma(rowC[-(ptrdiff_t) stride]);
+      lumaUp = rgba8Luma(rowC[stride]);
+      lumaLeft = rgba8Luma(rowC[-1]);
+      lumaRight = rgba8Luma(rowC[1]);
+    } else {
+      colorCenter = glm::vec3(texture(u->u_screenTexture, texCoord));
+      lumaCenter = rgb2luma(colorCenter);
+      lumaDown = rgb2luma(glm::vec3(textureLodOffset(u->u_screenTexture, texCoord, 0.f, glm::ivec2(0, -1))));
+      lumaUp = rgb2luma(glm::vec3(textureLodOffset(u->u_screenTexture, texCoord, 0.f, glm::ivec2(0, 1))));
+      lumaLeft = rgb2luma(glm::vec3(textureLodOffset(u->u_screenTexture, texCoord, 0.f, glm::ivec2(-1, 0))));
+      lumaRight = rgb2luma(glm::vec3(textureLodOffset(u->u_screenTexture, texCoord, 0.f, glm::ivec2(1, 0))));
+    }
+
     float lumaMin = glm::min(lumaCenter, glm::min(glm::min(lumaDown, lumaUp), glm::min(lumaLeft, lumaRight)));
     float lumaMax = glm::max(lumaCenter, glm::max(glm::max(lumaDown, lumaUp), glm::max(lumaLeft, lumaRight)));
-
-    // Compute the delta.
     float lumaRange = lumaMax - lumaMin;
 
-    // If the luma variation is lower that a threshold (or if we are in a really dark area), we are not on an edge, don't perform any AA.
     if (lumaRange < glm::max(EDGE_THRESHOLD_MIN, lumaMax * EDGE_THRESHOLD_MAX)) {
       return colorCenter;
     }
 
-    // Query the 4 remaining corners lumas.
-    float lumaDownLeft = rgb2luma(textureLodOffset(u->u_screenTexture, v->v_texCoord, 0.f, glm::ivec2(-1, -1)));
-    float lumaUpRight = rgb2luma(textureLodOffset(u->u_screenTexture, v->v_texCoord, 0.f, glm::ivec2(1, 1)));
-    float lumaUpLeft = rgb2luma(textureLodOffset(u->u_screenTexture, v->v_texCoord, 0.f, glm::ivec2(-1, 1)));
-    float lumaDownRight = rgb2luma(textureLodOffset(u->u_screenTexture, v->v_texCoord, 0.f, glm::ivec2(1, -1)));
+    float lumaDownLeft, lumaUpRight, lumaUpLeft, lumaDownRight;
+    if (directTexel) {
+      const RGBA *data = buf->getRawDataPtr();
+      size_t stride = buf->getInnerWidth();
+      const RGBA *rowD = data + (size_t) (iy - 1) * stride + ix;
+      const RGBA *rowU = data + (size_t) (iy + 1) * stride + ix;
+      lumaDownLeft = rgba8Luma(rowD[-1]);
+      lumaDownRight = rgba8Luma(rowD[1]);
+      lumaUpLeft = rgba8Luma(rowU[-1]);
+      lumaUpRight = rgba8Luma(rowU[1]);
+    } else {
+      lumaDownLeft = rgb2luma(glm::vec3(textureLodOffset(u->u_screenTexture, texCoord, 0.f, glm::ivec2(-1, -1))));
+      lumaUpRight = rgb2luma(glm::vec3(textureLodOffset(u->u_screenTexture, texCoord, 0.f, glm::ivec2(1, 1))));
+      lumaUpLeft = rgb2luma(glm::vec3(textureLodOffset(u->u_screenTexture, texCoord, 0.f, glm::ivec2(-1, 1))));
+      lumaDownRight = rgb2luma(glm::vec3(textureLodOffset(u->u_screenTexture, texCoord, 0.f, glm::ivec2(1, -1))));
+    }
 
-    // Combine the four edges lumas (using intermediary variables for future computations with the same values).
     float lumaDownUp = lumaDown + lumaUp;
     float lumaLeftRight = lumaLeft + lumaRight;
-
-    // Same for corners
     float lumaLeftCorners = lumaDownLeft + lumaUpLeft;
     float lumaDownCorners = lumaDownLeft + lumaDownRight;
     float lumaRightCorners = lumaDownRight + lumaUpRight;
     float lumaUpCorners = lumaUpRight + lumaUpLeft;
 
-    // Compute an estimation of the gradient along the horizontal and vertical axis.
-    float edgeHorizontal = abs(-2.0f * lumaLeft + lumaLeftCorners) + abs(-2.0f * lumaCenter + lumaDownUp) * 2.0f
-        + abs(-2.0f * lumaRight + lumaRightCorners);
-    float edgeVertical = abs(-2.0f * lumaUp + lumaUpCorners) + abs(-2.0f * lumaCenter + lumaLeftRight) * 2.0f
-        + abs(-2.0f * lumaDown + lumaDownCorners);
+    float edgeHorizontal = std::fabs(-2.0f * lumaLeft + lumaLeftCorners) + std::fabs(-2.0f * lumaCenter + lumaDownUp) * 2.0f
+        + std::fabs(-2.0f * lumaRight + lumaRightCorners);
+    float edgeVertical = std::fabs(-2.0f * lumaUp + lumaUpCorners) + std::fabs(-2.0f * lumaCenter + lumaLeftRight) * 2.0f
+        + std::fabs(-2.0f * lumaDown + lumaDownCorners);
 
-    // Is the local edge horizontal or vertical ?
     bool isHorizontal = (edgeHorizontal >= edgeVertical);
-
-    // Choose the step size (one pixel) accordingly.
     float stepLength = isHorizontal ? inverseScreenSize.y : inverseScreenSize.x;
 
-    // Select the two neighboring texels lumas in the opposite direction to the local edge.
     float luma1 = isHorizontal ? lumaDown : lumaLeft;
     float luma2 = isHorizontal ? lumaUp : lumaRight;
-    // Compute gradients in this direction.
     float gradient1 = luma1 - lumaCenter;
     float gradient2 = luma2 - lumaCenter;
+    bool is1Steepest = std::fabs(gradient1) >= std::fabs(gradient2);
+    float gradientScaled = 0.25f * glm::max(std::fabs(gradient1), std::fabs(gradient2));
 
-    // Which direction is the steepest ?
-    bool is1Steepest = abs(gradient1) >= abs(gradient2);
-
-    // Gradient in the corresponding direction, normalized.
-    float gradientScaled = 0.25f * glm::max(abs(gradient1), abs(gradient2));
-
-    // Average luma in the correct direction.
     float lumaLocalAverage = 0.0f;
     if (is1Steepest) {
-      // Switch the direction
       stepLength = -stepLength;
       lumaLocalAverage = 0.5f * (luma1 + lumaCenter);
     } else {
       lumaLocalAverage = 0.5f * (luma2 + lumaCenter);
     }
 
-    // Shift UV in the correct direction by half a pixel.
-    glm::vec2 currentUv = v->v_texCoord;
+    glm::vec2 currentUv = texCoord;
     if (isHorizontal) {
       currentUv.y += stepLength * 0.5f;
     } else {
       currentUv.x += stepLength * 0.5f;
     }
 
-    // Compute offset (for each iteration step) in the right direction.
-    glm::vec2
-        offset = isHorizontal ? glm::vec2(inverseScreenSize.x, 0.0f) : glm::vec2(0.0f, inverseScreenSize.y);
-    // Compute UVs to explore on each side of the edge, orthogonally. The QUALITY allows us to step faster.
+    glm::vec2 offset = isHorizontal ? glm::vec2(inverseScreenSize.x, 0.0f) : glm::vec2(0.0f, inverseScreenSize.y);
     glm::vec2 uv1 = currentUv - offset * QUALITY(0.f);
     glm::vec2 uv2 = currentUv + offset * QUALITY(0.f);
 
-    float lumaEnd1;
-    float lumaEnd2;
-
-    // If the luma deltas at the current extremities is larger than the local gradient, we have reached the side of the edge.
+    float lumaEnd1 = 0.0f;
+    float lumaEnd2 = 0.0f;
     bool reached1 = false;
     bool reached2 = false;
-    bool reachedBoth = false;
 
-    // If both sides have not been reached, continue to explore.
     for (int i = 1; i < ITERATIONS; i++) {
-      // If needed, read luma in 1st direction, compute delta.
       if (!reached1) {
-        lumaEnd1 = rgb2luma(texture(u->u_screenTexture, uv1));
-        lumaEnd1 = lumaEnd1 - lumaLocalAverage;
-        // If the luma deltas at the current extremities is larger than the local gradient, we have reached the side of the edge.
-        reached1 = abs(lumaEnd1) >= gradientScaled;
-      }
-      // If needed, read luma in opposite direction, compute delta.
-      if (!reached2) {
-        lumaEnd2 = rgb2luma(texture(u->u_screenTexture, uv2));
-        lumaEnd2 = lumaEnd2 - lumaLocalAverage;
-        // If the luma deltas at the current extremities is larger than the local gradient, we have reached the side of the edge.
-        reached2 = abs(lumaEnd2) >= gradientScaled;
-      }
-      reachedBoth = reached1 && reached2;
-
-      // If the side is not reached, we continue to explore in this direction, with a variable quality.
-      if (!reached1) {
-        uv1 -= offset * QUALITY(i);
+        lumaEnd1 = rgb2luma(glm::vec3(texture(u->u_screenTexture, uv1))) - lumaLocalAverage;
+        reached1 = std::fabs(lumaEnd1) >= gradientScaled;
       }
       if (!reached2) {
-        uv2 += offset * QUALITY(i);
+        lumaEnd2 = rgb2luma(glm::vec3(texture(u->u_screenTexture, uv2))) - lumaLocalAverage;
+        reached2 = std::fabs(lumaEnd2) >= gradientScaled;
       }
-
-      // If both sides have been reached, stop the exploration.
-      if (reachedBoth) {
+      if (reached1 && reached2) {
         break;
       }
+      if (!reached1) uv1 -= offset * QUALITY(i);
+      if (!reached2) uv2 += offset * QUALITY(i);
     }
 
-    // Compute the distances to each side edge of the edge (!).
-    float distance1 = isHorizontal ? (v->v_texCoord.x - uv1.x) : (v->v_texCoord.y - uv1.y);
-    float distance2 = isHorizontal ? (uv2.x - v->v_texCoord.x) : (uv2.y - v->v_texCoord.y);
-
-    // In which direction is the side of the edge closer ?
+    float distance1 = isHorizontal ? (texCoord.x - uv1.x) : (texCoord.y - uv1.y);
+    float distance2 = isHorizontal ? (uv2.x - texCoord.x) : (uv2.y - texCoord.y);
     bool isDirection1 = distance1 < distance2;
     float distanceFinal = glm::min(distance1, distance2);
 
-    // Is the luma at center smaller than the local average ?
     bool isLumaCenterSmaller = lumaCenter < lumaLocalAverage;
-
-    // If the luma at center is smaller than at its neighbour, the delta luma at each end should be positive (same variation).
     bool correctVariation1 = (lumaEnd1 < 0.0f) != isLumaCenterSmaller;
     bool correctVariation2 = (lumaEnd2 < 0.0f) != isLumaCenterSmaller;
-
-    // Only keep the result in the direction of the closer side of the edge.
     bool correctVariation = isDirection1 ? correctVariation1 : correctVariation2;
 
-    // Length of the edge.
     float edgeLength = (distance1 + distance2);
-
-    // UV offset: read in the direction of the closest side of the edge.
     float pixelOffset = -distanceFinal / edgeLength + 0.5f;
-
-    // If the luma variation is incorrect, do not offset.
     float finalOffset = correctVariation ? pixelOffset : 0.0f;
 
-    // Sub-pixel shifting
-    // Full weighted average of the luma over the 3x3 neighborhood.
     float lumaAverage = (1.0f / 12.0f) * (2.0f * (lumaDownUp + lumaLeftRight) + lumaLeftCorners + lumaRightCorners);
-    // Ratio of the delta between the global average and the center luma, over the luma range in the 3x3 neighborhood.
-    float subPixelOffset1 = glm::clamp(glm::abs(lumaAverage - lumaCenter) / lumaRange, 0.0f, 1.0f);
+    float subPixelOffset1 = glm::clamp(std::fabs(lumaAverage - lumaCenter) / lumaRange, 0.0f, 1.0f);
     float subPixelOffset2 = (-2.0f * subPixelOffset1 + 3.0f) * subPixelOffset1 * subPixelOffset1;
-    // Compute a sub-pixel offset based on this delta.
     float subPixelOffsetFinal = subPixelOffset2 * subPixelOffset2 * SUBPIXEL_QUALITY;
-
-    // Pick the biggest of the two offsets.
     finalOffset = glm::max(finalOffset, subPixelOffsetFinal);
 
-    // Compute the final UV coordinates.
-    glm::vec2 finalUv = v->v_texCoord;
+    glm::vec2 finalUv = texCoord;
     if (isHorizontal) {
       finalUv.y += finalOffset * stepLength;
     } else {
       finalUv.x += finalOffset * stepLength;
     }
-
-    // Read the color at the new UV coordinates, and use it.
-    glm::vec3 finalColor = texture(u->u_screenTexture, finalUv);
-    return finalColor;
+    return glm::vec3(texture(u->u_screenTexture, finalUv));
   }
 
   void shaderMain() override {
-    gl->FragColor = glm::vec4(fxaa(), 1.f);
+    gl->FragColor = glm::vec4(fxaaAt(v->v_texCoord), 1.f);
+  }
+
+  void shaderMainQuad(void *const varyings[4],
+                      const glm::vec4 fragCoords[4],
+                      bool frontFacing,
+                      uint8_t activeMask,
+                      glm::vec4 outColors[4],
+                      bool outDiscard[4]) override {
+    for (int i = 0; i < 4; i++) {
+      if (!(activeMask & (1u << i))) continue;
+      const auto *var = static_cast<const ShaderVaryings *>(varyings[i]);
+      outColors[i] = glm::vec4(fxaaAt(var->v_texCoord), 1.f);
+    }
   }
 };
 

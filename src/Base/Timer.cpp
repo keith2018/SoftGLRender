@@ -4,6 +4,7 @@
  *
  */
 
+#include <cstdint>
 #include "Timer.h"
 
 namespace SoftGL {

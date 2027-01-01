@@ -123,13 +123,14 @@ const int FrustumClipMaskArray[6] = {
     FrustumClipMask::NEGATIVE_Z,
 };
 
+// Clip planes for [0, w] depth convention: -w <= x <= w, -w <= y <= w, 0 <= z <= w
 const glm::vec4 FrustumClipPlane[6] = {
     {-1, 0, 0, 1},
     {1, 0, 0, 1},
     {0, -1, 0, 1},
     {0, 1, 0, 1},
     {0, 0, -1, 1},
-    {0, 0, 1, 1}
+    {0, 0, 1, 0}
 };
 
 }

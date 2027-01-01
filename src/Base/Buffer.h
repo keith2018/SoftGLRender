@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include "GLMInc.h"
 #include "MemoryUtils.h"
 
@@ -83,9 +84,37 @@ class Buffer {
     return height_;
   }
 
+  inline size_t getInnerWidth() const {
+    return innerWidth_;
+  }
+
+  inline size_t getTileWidth() const {
+    return tileWidth_;
+  }
+
+  inline bool isLinear() const {
+    return layout_ == Layout_Linear;
+  }
+
+  inline bool isTiled() const {
+    return layout_ == Layout_Tiled;
+  }
+
+  static inline size_t tiled4x4Index(size_t x, size_t y, size_t tileWidth) {
+    return (((y >> 2) * tileWidth + (x >> 2)) << 4) | ((y & 3) << 2) | (x & 3);
+  }
+
+  static std::shared_ptr<Buffer<T>> makeTiled4x4FromLinear(const Buffer<T> &src);
+
   inline T *get(size_t x, size_t y) {
     T *ptr = data_.get();
     if (ptr != nullptr && x < width_ && y < height_) {
+      if (layout_ == Layout_Linear) {
+        return &ptr[x + y * innerWidth_];
+      }
+      if (layout_ == Layout_Tiled) {
+        return &ptr[tiled4x4Index(x, y, tileWidth_)];
+      }
       return &ptr[convertIndex(x, y)];
     }
     return nullptr;
@@ -94,7 +123,13 @@ class Buffer {
   inline void set(size_t x, size_t y, const T &pixel) {
     T *ptr = data_.get();
     if (ptr != nullptr && x < width_ && y < height_) {
-      ptr[convertIndex(x, y)] = pixel;
+      if (layout_ == Layout_Linear) {
+        ptr[x + y * innerWidth_] = pixel;
+      } else if (layout_ == Layout_Tiled) {
+        ptr[tiled4x4Index(x, y, tileWidth_)] = pixel;
+      } else {
+        ptr[convertIndex(x, y)] = pixel;
+      }
     }
   }
 
@@ -133,8 +168,10 @@ class Buffer {
   size_t height_ = 0;
   size_t innerWidth_ = 0;
   size_t innerHeight_ = 0;
+  size_t tileWidth_ = 0;
   std::shared_ptr<T> data_ = nullptr;
   size_t dataSize_ = 0;
+  BufferLayout layout_ = Layout_Linear;
 };
 
 template<typename T>
@@ -142,19 +179,15 @@ class TiledBuffer : public Buffer<T> {
  public:
 
   void initLayout() override {
-    tileWidth_ = (this->width_ + tileSize_ - 1) / tileSize_;
+    this->layout_ = Layout_Tiled;
+    this->tileWidth_ = (this->width_ + tileSize_ - 1) / tileSize_;
     tileHeight_ = (this->height_ + tileSize_ - 1) / tileSize_;
-    this->innerWidth_ = tileWidth_ * tileSize_;
+    this->innerWidth_ = this->tileWidth_ * tileSize_;
     this->innerHeight_ = tileHeight_ * tileSize_;
   }
 
   inline size_t convertIndex(size_t x, size_t y) const override {
-    uint16_t tileX = x >> bits_;              // x / tileSize_
-    uint16_t tileY = y >> bits_;              // y / tileSize_
-    uint16_t inTileX = x & (tileSize_ - 1);   // x % tileSize_
-    uint16_t inTileY = y & (tileSize_ - 1);   // y % tileSize_
-
-    return ((tileY * tileWidth_ + tileX) << bits_ << bits_) + (inTileY << bits_) + inTileX;
+    return Buffer<T>::tiled4x4Index(x, y, this->tileWidth_);
   }
 
   BufferLayout getLayout() const override {
@@ -164,7 +197,6 @@ class TiledBuffer : public Buffer<T> {
  private:
   const static int tileSize_ = 4;   // 4 x 4
   const static int bits_ = 2;       // tileSize_ = 2^bits_
-  size_t tileWidth_ = 0;
   size_t tileHeight_ = 0;
 };
 
@@ -173,6 +205,7 @@ class MortonBuffer : public Buffer<T> {
  public:
 
   void initLayout() override {
+    this->layout_ = Layout_Morton;
     tileWidth_ = (this->width_ + tileSize_ - 1) / tileSize_;
     tileHeight_ = (this->height_ + tileSize_ - 1) / tileSize_;
     this->innerWidth_ = tileWidth_ * tileSize_;
@@ -230,20 +263,50 @@ template<typename T>
 std::shared_ptr<Buffer<T>> Buffer<T>::makeLayout(size_t w, size_t h, BufferLayout layout) {
   std::shared_ptr<Buffer<T>> ret = nullptr;
   switch (layout) {
-    case Layout_Tiled: {
+    case Layout_Tiled:
       ret = std::make_shared<TiledBuffer<T>>();
-    }
-    case Layout_Morton: {
+      break;
+    case Layout_Morton:
       ret = std::make_shared<MortonBuffer<T>>();
-    }
+      break;
     case Layout_Linear:
-    default: {
+    default:
       ret = std::make_shared<Buffer<T>>();
-    }
+      break;
   }
 
   ret->create(w, h);
   return ret;
+}
+
+template<typename T>
+std::shared_ptr<Buffer<T>> Buffer<T>::makeTiled4x4FromLinear(const Buffer<T> &src) {
+  size_t w = src.getWidth();
+  size_t h = src.getHeight();
+  auto dst = makeLayout(w, h, Layout_Tiled);
+  const T *srcData = src.getRawDataPtr();
+  T *dstData = dst->getRawDataPtr();
+  if (!srcData || !dstData) {
+    return dst;
+  }
+
+  size_t srcStride = src.getInnerWidth();
+  size_t tileW = dst->getTileWidth();
+  size_t tileH = (h + 3) >> 2;
+  for (size_t ty = 0; ty < tileH; ty++) {
+    size_t yBase = ty << 2;
+    size_t yCount = (yBase + 4 <= h) ? 4 : (h - yBase);
+    for (size_t tx = 0; tx < tileW; tx++) {
+      size_t xBase = tx << 2;
+      size_t xCount = (xBase + 4 <= w) ? 4 : (w - xBase);
+      T *tileDst = dstData + ((ty * tileW + tx) << 4);
+      for (size_t ly = 0; ly < yCount; ly++) {
+        const T *srcRow = srcData + (yBase + ly) * srcStride + xBase;
+        std::memcpy(tileDst + (ly << 2), srcRow, xCount * sizeof(T));
+      }
+    }
+  }
+  return dst;
 }
 
 }

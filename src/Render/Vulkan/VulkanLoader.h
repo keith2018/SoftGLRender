@@ -15,11 +15,7 @@
 #define VK_USE_PLATFORM_WIN32_KHR
 #endif
 
-#ifdef PLATFORM_OSX
-#include "MoltenVK/mvk_vulkan.h"
-#else
 #include "vulkan/vulkan.h"
-#endif
 
 #define REG_VK_FUNC(name) static PFN_##name name
 #define LOAD_VK_FUNC(name) name = (PFN_##name) vkGetInstanceProcAddr(instance, #name)

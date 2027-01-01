@@ -41,7 +41,7 @@ T calcBlendFunc(const T &src, const T &dst, const BlendFunction &func) {
   return src + dst;
 }
 
-glm::vec4 calcBlendColor(glm::vec4 &src, glm::vec4 &dst, const BlendParameters &params) {
+inline glm::vec4 calcBlendColor(glm::vec4 &src, glm::vec4 &dst, const BlendParameters &params) {
   auto srcRgb = glm::vec3(src);
   auto dstRgb = glm::vec3(dst);
   auto srcRgbF = calcBlendFactor<glm::vec3>(srcRgb, src.a, dstRgb, dst.a, params.blendSrcRgb);

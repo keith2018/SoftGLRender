@@ -67,8 +67,18 @@ void ConfigPanel::drawSettings() {
   ImGui::Separator();
   ImGui::Text("renderer");
   for (int i = 0; i < 3; i++) {
+    const bool vulkanDisabled = (i == Renderer_Vulkan && !vulkanAvailable_);
+    if (vulkanDisabled) {
+      ImGui::BeginDisabled();
+    }
     if (ImGui::RadioButton(rendererItems[i], config_.rendererType == i)) {
       config_.rendererType = i;
+    }
+    if (vulkanDisabled) {
+      ImGui::EndDisabled();
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Vulkan runtime is not available");
+      }
     }
     ImGui::SameLine();
   }

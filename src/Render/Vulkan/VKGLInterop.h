@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <glad/glad.h>
 #include "Render/Vulkan/VKContext.h"
 
@@ -67,14 +68,19 @@ class VKGLInterop {
   }
   ~VKGLInterop();
 
+  void destroy();
+
   static inline const void *getExtImageCreateInfo() { return &extMemoryImageCreateInfo_; }
   static inline const void *getExtMemoryAllocateInfo() { return &exportMemoryAllocateInfo_; }
 
   inline VkSemaphore getSemaphoreGLReady() const { return glReady_.vkRef; }
   inline VkSemaphore getSemaphoreGLComplete() const { return glComplete_.vkRef; }
 
+  VkSemaphore consumeSemaphoreWait();
+  VkSemaphore markSemaphoreSignal();
+
   void createSharedSemaphores();
-  void createSharedMemory(VkDeviceMemory memory, VkDeviceSize allocationSize);
+  void createSharedMemory(VkDeviceMemory memory, VkDeviceSize allocationSize, bool dedicated = false);
 
   void setGLTexture2DStorage(GLuint texture, GLsizei levels, GLenum internalFormat, GLsizei width, GLsizei height);
 
@@ -82,7 +88,8 @@ class VKGLInterop {
   void signalGLComplete();
 
  public:
-  static void checkFunctionsAvailable();
+  static bool matchesGLDeviceUUID(const uint8_t *vkDeviceUUID);
+  static void checkFunctionsAvailable(const uint8_t *vkDeviceUUID = nullptr);
   static inline void setVkExtensionsAvailable(bool available) { vkExtensionsAvailable_ = available; };
   static inline bool isAvailable() { return vkExtensionsAvailable_ && functionsAvailable_; }
 
@@ -96,6 +103,8 @@ class VKGLInterop {
   SharedMemory sharedMemory_{};
   SharedSemaphore glReady_{};
   SharedSemaphore glComplete_{};
+  bool glReadySignaled_ = false;
+  bool glCompleteSignaled_ = false;
 
  private:
   static bool vkExtensionsAvailable_;

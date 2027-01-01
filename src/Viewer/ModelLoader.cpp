@@ -4,18 +4,20 @@
  *
  */
 
+#include <cstdint>
 #include "ModelLoader.h"
 
-#include <iostream>
+#include <algorithm>
 #include <set>
+#include <thread>
 #include <assimp/Importer.hpp>
 #include <assimp/postprocess.h>
 #include <assimp/GltfMaterial.h>
 
 #include "Base/ImageUtils.h"
-#include "Base/ThreadPool.h"
-#include "Base/StringUtils.h"
 #include "Base/Logger.h"
+#include "Base/StringUtils.h"
+#include "Base/ThreadPool.h"
 #include "Cube.h"
 
 namespace SoftGL {
@@ -27,11 +29,16 @@ ModelLoader::ModelLoader(Config &config) : config_(config) {
   loadFloor();
 }
 
-void ModelLoader::loadCubeMesh(ModelVertexes &mesh) {
+void ModelLoader::loadCubeMesh(MeshData &mesh) {
   const float *cubeVertexes = Cube::getCubeVertexes();
 
+  mesh.vertexes.clear();
+  mesh.indices.clear();
   mesh.primitiveType = Primitive_TRIANGLE;
   mesh.primitiveCnt = 12;
+  mesh.vertexes.reserve(36);
+  mesh.indices.reserve(36);
+
   for (int i = 0; i < 12; i++) {
     for (int j = 0; j < 3; j++) {
       Vertex vertex{};
@@ -42,24 +49,23 @@ void ModelLoader::loadCubeMesh(ModelVertexes &mesh) {
       mesh.indices.push_back(i * 3 + j);
     }
   }
-  mesh.InitVertexes();
+  mesh.markVertexesDirty();
 }
 
 void ModelLoader::loadWorldAxis() {
   float axisY = -0.01f;
   int idx = 0;
   for (int i = -16; i <= 16; i++) {
-    scene_.worldAxis.vertexes.push_back({glm::vec3(-3.2, axisY, 0.2f * (float) i)});
-    scene_.worldAxis.vertexes.push_back({glm::vec3(3.2, axisY, 0.2f * (float) i)});
+    scene_.worldAxis.vertexes.push_back({glm::vec3(-3.2f, axisY, 0.2f * static_cast<float>(i))});
+    scene_.worldAxis.vertexes.push_back({glm::vec3(3.2f, axisY, 0.2f * static_cast<float>(i))});
     scene_.worldAxis.indices.push_back(idx++);
     scene_.worldAxis.indices.push_back(idx++);
 
-    scene_.worldAxis.vertexes.push_back({glm::vec3(0.2f * (float) i, axisY, -3.2)});
-    scene_.worldAxis.vertexes.push_back({glm::vec3(0.2f * (float) i, axisY, 3.2)});
+    scene_.worldAxis.vertexes.push_back({glm::vec3(0.2f * static_cast<float>(i), axisY, -3.2f)});
+    scene_.worldAxis.vertexes.push_back({glm::vec3(0.2f * static_cast<float>(i), axisY, 3.2f)});
     scene_.worldAxis.indices.push_back(idx++);
     scene_.worldAxis.indices.push_back(idx++);
   }
-  scene_.worldAxis.InitVertexes();
 
   scene_.worldAxis.primitiveType = Primitive_LINE;
   scene_.worldAxis.primitiveCnt = scene_.worldAxis.indices.size() / 2;
@@ -81,7 +87,6 @@ void ModelLoader::loadLights() {
   scene_.pointLight.material->shadingModel = Shading_BaseColor;
   scene_.pointLight.material->baseColor = glm::vec4(config_.pointLightColor, 1.f);
   scene_.pointLight.material->pointSize = 10.f;
-  scene_.pointLight.InitVertexes();
 }
 
 void ModelLoader::loadFloor() {
@@ -95,12 +100,7 @@ void ModelLoader::loadFloor() {
                                    glm::vec3(0.f, 1.f, 0.f)});
   scene_.floor.vertexes.push_back({glm::vec3(floorSize, floorY, floorSize), glm::vec2(1.f, 1.f),
                                    glm::vec3(0.f, 1.f, 0.f)});
-  scene_.floor.indices.push_back(0);
-  scene_.floor.indices.push_back(2);
-  scene_.floor.indices.push_back(1);
-  scene_.floor.indices.push_back(0);
-  scene_.floor.indices.push_back(3);
-  scene_.floor.indices.push_back(2);
+  scene_.floor.indices = {0, 2, 1, 0, 3, 2};
 
   scene_.floor.primitiveType = Primitive_TRIANGLE;
   scene_.floor.primitiveCnt = 2;
@@ -111,14 +111,14 @@ void ModelLoader::loadFloor() {
   scene_.floor.material->doubleSided = true;
 
   scene_.floor.aabb = BoundingBox(glm::vec3(-2, 0, -2), glm::vec3(2, 0, 2));
-  scene_.floor.InitVertexes();
 }
 
 bool ModelLoader::loadSkybox(const std::string &filepath) {
+  std::lock_guard<std::mutex> lk(modelLoadMutex_);
   if (filepath.empty()) {
     return false;
   }
-  if (scene_.skybox.primitiveCnt <= 0) {
+  if (scene_.skybox.primitiveCnt == 0) {
     loadCubeMesh(scene_.skybox);
   }
 
@@ -129,21 +129,32 @@ bool ModelLoader::loadSkybox(const std::string &filepath) {
   }
 
   LOGD("load skybox, path: %s", filepath.c_str());
-  auto material = std::make_shared<SkyboxMaterial>();
+  auto material = std::make_shared<Material>();
   material->shadingModel = Shading_Skybox;
 
   std::vector<std::shared_ptr<Buffer<RGBA>>> skyboxTex;
-  if (StringUtils::endsWith(filepath, "/")) {
+  if (StringUtils::endsWith(filepath, "/") || StringUtils::endsWith(filepath, "\\")) {
+    static const char *kFaceNames[6] = {"right.jpg", "left.jpg", "top.jpg",
+                                        "bottom.jpg", "front.jpg", "back.jpg"};
     skyboxTex.resize(6);
 
-    ThreadPool pool(6);
-    pool.pushTask([&](int thread_id) { skyboxTex[0] = loadTextureFile(filepath + "right.jpg"); });
-    pool.pushTask([&](int thread_id) { skyboxTex[1] = loadTextureFile(filepath + "left.jpg"); });
-    pool.pushTask([&](int thread_id) { skyboxTex[2] = loadTextureFile(filepath + "top.jpg"); });
-    pool.pushTask([&](int thread_id) { skyboxTex[3] = loadTextureFile(filepath + "bottom.jpg"); });
-    pool.pushTask([&](int thread_id) { skyboxTex[4] = loadTextureFile(filepath + "front.jpg"); });
-    pool.pushTask([&](int thread_id) { skyboxTex[5] = loadTextureFile(filepath + "back.jpg"); });
-    pool.waitTasksFinish();
+    {
+      ThreadPool pool(6);
+      for (int face = 0; face < 6; face++) {
+        std::string facePath = filepath + kFaceNames[face];
+        pool.pushTask([this, face, facePath, &skyboxTex](size_t) {
+          skyboxTex[face] = loadTextureFile(facePath);
+        });
+      }
+      pool.waitTasksFinish();
+    }
+
+    for (int face = 0; face < 6; face++) {
+      if (!skyboxTex[face]) {
+        LOGE("loadSkybox failed: missing face %s in %s", kFaceNames[face], filepath.c_str());
+        return false;
+      }
+    }
 
     auto &texData = material->textureData[MaterialTexType_CUBE];
     texData.tag = filepath;
@@ -154,14 +165,17 @@ bool ModelLoader::loadSkybox(const std::string &filepath) {
     texData.wrapModeV = Wrap_CLAMP_TO_EDGE;
     texData.wrapModeW = Wrap_CLAMP_TO_EDGE;
   } else {
-    skyboxTex.resize(1);
-    skyboxTex[0] = loadTextureFile(filepath);
+    auto tex = loadTextureFile(filepath);
+    if (!tex) {
+      LOGE("loadSkybox failed: cannot load %s", filepath.c_str());
+      return false;
+    }
 
     auto &texData = material->textureData[MaterialTexType_EQUIRECTANGULAR];
     texData.tag = filepath;
-    texData.width = skyboxTex[0]->getWidth();
-    texData.height = skyboxTex[0]->getHeight();
-    texData.data = std::move(skyboxTex);
+    texData.width = tex->getWidth();
+    texData.height = tex->getHeight();
+    texData.data = {std::move(tex)};
     texData.wrapModeU = Wrap_CLAMP_TO_EDGE;
     texData.wrapModeV = Wrap_CLAMP_TO_EDGE;
     texData.wrapModeW = Wrap_CLAMP_TO_EDGE;
@@ -184,85 +198,131 @@ bool ModelLoader::loadModel(const std::string &filepath) {
     return true;
   }
 
-  modelCache_[filepath] = std::make_shared<Model>();
-  scene_.model = modelCache_[filepath];
-
   LOGD("load model, path: %s", filepath.c_str());
 
-  // load model
   Assimp::Importer importer;
-  if (filepath.empty()) {
-    LOGE("ModelLoader::loadModel, empty model file path.");
-    return false;
-  }
-  const aiScene *scene = importer.ReadFile(filepath,
-                                           aiProcess_Triangulate |
-                                               aiProcess_CalcTangentSpace |
-                                               aiProcess_FlipUVs |
-                                               aiProcess_GenBoundingBoxes);
-  if (!scene
-      || scene->mFlags == AI_SCENE_FLAGS_INCOMPLETE
-      || !scene->mRootNode) {
+  const aiScene *aiScenePtr = importer.ReadFile(filepath,
+                                                aiProcess_Triangulate |
+                                                    aiProcess_CalcTangentSpace |
+                                                    aiProcess_FlipUVs |
+                                                    aiProcess_GenBoundingBoxes);
+  if (!aiScenePtr || (aiScenePtr->mFlags & AI_SCENE_FLAGS_INCOMPLETE) || !aiScenePtr->mRootNode) {
     LOGE("ModelLoader::loadModel, description: %s", importer.GetErrorString());
     return false;
   }
-  scene_.model->resourcePath = filepath.substr(0, filepath.find_last_of('/'));
 
-  // preload textures
-  preloadTextureFiles(scene, scene_.model->resourcePath);
+  auto model = std::make_shared<Model>();
+  size_t slashPos = filepath.find_last_of("/\\");
+  model->resourcePath = (slashPos == std::string::npos) ? "." : filepath.substr(0, slashPos);
 
-  auto currTransform = glm::mat4(1.f);
-  if (!processNode(scene->mRootNode, scene, scene_.model->rootNode, currTransform)) {
+  // Preload textures in parallel
+  preloadTextureFiles(aiScenePtr, model->resourcePath);
+
+  // Build shared material list once per Assimp material index
+  model->materials.resize(aiScenePtr->mNumMaterials);
+  for (unsigned int i = 0; i < aiScenePtr->mNumMaterials; i++) {
+    model->materials[i] = buildMaterial(aiScenePtr->mMaterials[i], model->resourcePath);
+  }
+
+  glm::mat4 identity(1.f);
+  if (!processNode(aiScenePtr->mRootNode, aiScenePtr, *model, model->rootNode, identity)) {
     LOGE("ModelLoader::loadModel, process node failed.");
     return false;
   }
 
-  // model center transform
-  scene_.model->centeredTransform = adjustModelCenter(scene_.model->rootAABB);
+  model->centeredTransform = adjustModelCenter(model->rootAABB);
+
+  // Only publish to cache and active scene after loading completely succeeds
+  modelCache_[filepath] = model;
+  scene_.model = model;
   return true;
+}
+
+std::shared_ptr<Material> ModelLoader::buildMaterial(const aiMaterial *ai_material, const std::string &resDir) {
+  auto mat = std::make_shared<Material>();
+  mat->baseColor = glm::vec4(1.f);
+  mat->alphaMode = Alpha_Opaque;
+  mat->doubleSided = false;
+  mat->shadingModel = Shading_BlinnPhong;
+
+  if (!ai_material) {
+    return mat;
+  }
+
+  // alpha mode
+  aiString alphaMode;
+  if (ai_material->Get(AI_MATKEY_GLTF_ALPHAMODE, alphaMode) == aiReturn_SUCCESS) {
+    if (aiString("BLEND") == alphaMode) {
+      mat->alphaMode = Alpha_Blend;
+    }
+  }
+
+  // double sided
+  bool doubleSide = false;
+  if (ai_material->Get(AI_MATKEY_TWOSIDED, doubleSide) == aiReturn_SUCCESS) {
+    mat->doubleSided = doubleSide;
+  }
+
+  // shading model
+  aiShadingMode shadingMode;
+  if (ai_material->Get(AI_MATKEY_SHADING_MODEL, shadingMode) == aiReturn_SUCCESS) {
+    if (aiShadingMode_PBR_BRDF == shadingMode) {
+      mat->shadingModel = Shading_PBR;
+    }
+  }
+
+  for (int i = 0; i <= AI_TEXTURE_TYPE_MAX; i++) {
+    processMaterialTextures(ai_material, static_cast<aiTextureType>(i), resDir, *mat);
+  }
+
+  return mat;
 }
 
 bool ModelLoader::processNode(const aiNode *ai_node,
                               const aiScene *ai_scene,
+                              Model &outModel,
                               ModelNode &outNode,
-                              glm::mat4 &transform) {
+                              const glm::mat4 &parentTransform) {
   if (!ai_node) {
     return false;
   }
 
   outNode.transform = convertMatrix(ai_node->mTransformation);
-  auto currTransform = transform * outNode.transform;
+  glm::mat4 currTransform = parentTransform * outNode.transform;
 
+  outNode.meshes.reserve(ai_node->mNumMeshes);
   for (size_t i = 0; i < ai_node->mNumMeshes; i++) {
     const aiMesh *meshPtr = ai_scene->mMeshes[ai_node->mMeshes[i]];
     if (meshPtr) {
-      ModelMesh mesh;
-      if (processMesh(meshPtr, ai_scene, mesh)) {
-        scene_.model->meshCnt++;
-        scene_.model->primitiveCnt += mesh.primitiveCnt;
-        scene_.model->vertexCnt += mesh.vertexes.size();
+      MeshData mesh;
+      if (processMesh(meshPtr, outModel, mesh)) {
+        outModel.meshCnt++;
+        outModel.primitiveCnt += mesh.primitiveCnt;
+        outModel.vertexCnt += mesh.vertexes.size();
 
-        // bounding box
         auto bounds = mesh.aabb.transform(currTransform);
-        scene_.model->rootAABB.merge(bounds);
+        outModel.rootAABB.merge(bounds);
 
         outNode.meshes.push_back(std::move(mesh));
       }
     }
   }
 
+  outNode.children.reserve(ai_node->mNumChildren);
   for (size_t i = 0; i < ai_node->mNumChildren; i++) {
     ModelNode childNode;
-    if (processNode(ai_node->mChildren[i], ai_scene, childNode, currTransform)) {
+    if (processNode(ai_node->mChildren[i], ai_scene, outModel, childNode, currTransform)) {
       outNode.children.push_back(std::move(childNode));
     }
   }
   return true;
 }
 
-bool ModelLoader::processMesh(const aiMesh *ai_mesh, const aiScene *ai_scene, ModelMesh &outMesh) {
+bool ModelLoader::processMesh(const aiMesh *ai_mesh, const Model &model, MeshData &outMesh) {
   std::vector<Vertex> vertexes;
-  std::vector<int> indices;
+  std::vector<int32_t> indices;
+  vertexes.reserve(ai_mesh->mNumVertices);
+  indices.reserve(ai_mesh->mNumFaces * 3);
 
   for (size_t i = 0; i < ai_mesh->mNumVertices; i++) {
     Vertex vertex{};
@@ -289,51 +349,24 @@ bool ModelLoader::processMesh(const aiMesh *ai_mesh, const aiScene *ai_scene, Mo
     }
     vertexes.push_back(vertex);
   }
+
   for (size_t i = 0; i < ai_mesh->mNumFaces; i++) {
-    aiFace face = ai_mesh->mFaces[i];
+    const aiFace &face = ai_mesh->mFaces[i];
     if (face.mNumIndices != 3) {
       LOGE("ModelLoader::processMesh, mesh not transformed to triangle mesh.");
       return false;
     }
     for (size_t j = 0; j < face.mNumIndices; ++j) {
-      indices.push_back((int) (face.mIndices[j]));
+      indices.push_back(static_cast<int32_t>(face.mIndices[j]));
     }
   }
 
-  outMesh.material = std::make_shared<Material>();
-  outMesh.material->baseColor = glm::vec4(1.f);
-  if (ai_mesh->mMaterialIndex >= 0) {
-    const aiMaterial *material = ai_scene->mMaterials[ai_mesh->mMaterialIndex];
-
-    // alpha mode
-    outMesh.material->alphaMode = Alpha_Opaque;
-    aiString alphaMode;
-    if (material->Get(AI_MATKEY_GLTF_ALPHAMODE, alphaMode) == aiReturn_SUCCESS) {
-      // "MASK" not support
-      if (aiString("BLEND") == alphaMode) {
-        outMesh.material->alphaMode = Alpha_Blend;
-      }
-    }
-
-    // double side
-    outMesh.material->doubleSided = false;
-    bool doubleSide;
-    if (material->Get(AI_MATKEY_TWOSIDED, doubleSide) == aiReturn_SUCCESS) {
-      outMesh.material->doubleSided = doubleSide;
-    }
-
-    // shading mode
-    outMesh.material->shadingModel = Shading_BlinnPhong;  // default
-    aiShadingMode shading_mode;
-    if (material->Get(AI_MATKEY_SHADING_MODEL, shading_mode) == aiReturn_SUCCESS) {
-      if (aiShadingMode_PBR_BRDF == shading_mode) {
-        outMesh.material->shadingModel = Shading_PBR;
-      }
-    }
-
-    for (int i = 0; i <= AI_TEXTURE_TYPE_MAX; i++) {
-      processMaterial(material, static_cast<aiTextureType>(i), *outMesh.material);
-    }
+  // Reuse shared material by index instead of cloning per mesh
+  if (ai_mesh->mMaterialIndex < model.materials.size() && model.materials[ai_mesh->mMaterialIndex]) {
+    outMesh.material = model.materials[ai_mesh->mMaterialIndex];
+  } else {
+    outMesh.material = std::make_shared<Material>();
+    outMesh.material->shadingModel = Shading_BlinnPhong;
   }
 
   outMesh.primitiveType = Primitive_TRIANGLE;
@@ -341,28 +374,28 @@ bool ModelLoader::processMesh(const aiMesh *ai_mesh, const aiScene *ai_scene, Mo
   outMesh.vertexes = std::move(vertexes);
   outMesh.indices = std::move(indices);
   outMesh.aabb = convertBoundingBox(ai_mesh->mAABB);
-  outMesh.InitVertexes();
-
   return true;
 }
 
-void ModelLoader::processMaterial(const aiMaterial *ai_material,
-                                  aiTextureType textureType,
-                                  Material &material) {
-  if (ai_material->GetTextureCount(textureType) <= 0) {
+void ModelLoader::processMaterialTextures(const aiMaterial *ai_material,
+                                          aiTextureType textureType,
+                                          const std::string &resDir,
+                                          Material &material) {
+  unsigned int texCount = ai_material->GetTextureCount(textureType);
+  if (texCount == 0) {
     return;
   }
-  for (size_t i = 0; i < ai_material->GetTextureCount(textureType); i++) {
-    aiTextureMapMode texMapMode[2];  // [u, v]
+  for (unsigned int i = 0; i < texCount; i++) {
+    aiTextureMapMode texMapMode[2] = {aiTextureMapMode_Wrap, aiTextureMapMode_Wrap};
     aiString texPath;
     aiReturn retStatus = ai_material->GetTexture(textureType, i, &texPath,
                                                  nullptr, nullptr, nullptr, nullptr,
                                                  &texMapMode[0]);
     if (retStatus != aiReturn_SUCCESS || texPath.length == 0) {
-      LOGW("load texture type=%d, index=%d failed with return value=%d", textureType, i, retStatus);
+      LOGW("load texture type=%d, index=%u failed with return value=%d", textureType, i, retStatus);
       continue;
     }
-    std::string absolutePath = scene_.model->resourcePath + "/" + texPath.C_Str();
+
     MaterialTexType texType = MaterialTexType_NONE;
     switch (textureType) {
       case aiTextureType_BASE_COLOR:
@@ -382,10 +415,10 @@ void ModelLoader::processMaterial(const aiMaterial *ai_material,
         texType = MaterialTexType_METAL_ROUGHNESS;
         break;
       default:
-//        LOGW("texture type: %s not support", aiTextureTypeToString(textureType));
-        continue;  // not support
+        continue;
     }
 
+    std::string absolutePath = resDir + "/" + texPath.C_Str();
     auto buffer = loadTextureFile(absolutePath);
     if (buffer) {
       auto &texData = material.textureData[texType];
@@ -419,43 +452,39 @@ BoundingBox ModelLoader::convertBoundingBox(const aiAABB &aabb) {
 }
 
 WrapMode ModelLoader::convertTexWrapMode(const aiTextureMapMode &mode) {
-  WrapMode retWrapMode;
   switch (mode) {
     case aiTextureMapMode_Wrap:
-      retWrapMode = Wrap_REPEAT;
-      break;
+      return Wrap_REPEAT;
     case aiTextureMapMode_Clamp:
-      retWrapMode = Wrap_CLAMP_TO_EDGE;
-      break;
+      return Wrap_CLAMP_TO_EDGE;
     case aiTextureMapMode_Mirror:
-      retWrapMode = Wrap_MIRRORED_REPEAT;
-      break;
+      return Wrap_MIRRORED_REPEAT;
     default:
-      retWrapMode = Wrap_REPEAT;
-      break;
+      return Wrap_REPEAT;
   }
-
-  return retWrapMode;
 }
 
-glm::mat4 ModelLoader::adjustModelCenter(BoundingBox &bounds) {
+glm::mat4 ModelLoader::adjustModelCenter(const BoundingBox &bounds) {
   glm::mat4 modelTransform(1.0f);
+  float boundsLen = glm::length(bounds.max - bounds.min);
+  if (boundsLen < 1e-6f) {
+    return modelTransform;
+  }
   glm::vec3 trans = (bounds.max + bounds.min) / -2.f;
   trans.y = -bounds.min.y;
-  float bounds_len = glm::length(bounds.max - bounds.min);
-  modelTransform = glm::scale(modelTransform, glm::vec3(3.f / bounds_len));
+  modelTransform = glm::scale(modelTransform, glm::vec3(3.f / boundsLen));
   modelTransform = glm::translate(modelTransform, trans);
   return modelTransform;
 }
 
 void ModelLoader::preloadTextureFiles(const aiScene *scene, const std::string &resDir) {
   std::set<std::string> texPaths;
-  for (int materialIdx = 0; materialIdx < scene->mNumMaterials; materialIdx++) {
+  for (unsigned int materialIdx = 0; materialIdx < scene->mNumMaterials; materialIdx++) {
     aiMaterial *material = scene->mMaterials[materialIdx];
     for (int texType = aiTextureType_NONE; texType <= AI_TEXTURE_TYPE_MAX; texType++) {
       auto textureType = static_cast<aiTextureType>(texType);
-      size_t texCnt = material->GetTextureCount(textureType);
-      for (size_t i = 0; i < texCnt; i++) {
+      unsigned int texCnt = material->GetTextureCount(textureType);
+      for (unsigned int i = 0; i < texCnt; i++) {
         aiString textPath;
         aiReturn retStatus = material->GetTexture(textureType, i, &textPath);
         if (retStatus != aiReturn_SUCCESS || textPath.length == 0) {
@@ -469,22 +498,24 @@ void ModelLoader::preloadTextureFiles(const aiScene *scene, const std::string &r
     return;
   }
 
-  ThreadPool pool(std::min(texPaths.size(), (size_t) std::thread::hardware_concurrency()));
-  for (auto &path : texPaths) {
-    pool.pushTask([&](int thread_id) {
+  size_t hwThreads = std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+  ThreadPool pool(std::min(texPaths.size(), hwThreads));
+  for (const auto &path : texPaths) {
+    // Capture path by value to avoid dangling reference across worker threads
+    pool.pushTask([this, path](size_t) {
       loadTextureFile(path);
     });
   }
 }
 
 std::shared_ptr<Buffer<RGBA>> ModelLoader::loadTextureFile(const std::string &path) {
-  texCacheMutex_.lock();
-  if (textureDataCache_.find(path) != textureDataCache_.end()) {
-    auto &buffer = textureDataCache_[path];
-    texCacheMutex_.unlock();
-    return buffer;
+  {
+    std::lock_guard<std::mutex> lock(texCacheMutex_);
+    auto it = textureDataCache_.find(path);
+    if (it != textureDataCache_.end()) {
+      return it->second;
+    }
   }
-  texCacheMutex_.unlock();
 
   LOGD("load texture, path: %s", path.c_str());
 
@@ -494,12 +525,13 @@ std::shared_ptr<Buffer<RGBA>> ModelLoader::loadTextureFile(const std::string &pa
     return nullptr;
   }
 
-  texCacheMutex_.lock();
-  textureDataCache_[path] = buffer;
-  texCacheMutex_.unlock();
+  {
+    std::lock_guard<std::mutex> lock(texCacheMutex_);
+    textureDataCache_[path] = buffer;
+  }
 
   return buffer;
 }
 
-}
-}
+}  // namespace View
+}  // namespace SoftGL

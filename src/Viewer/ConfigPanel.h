@@ -21,6 +21,7 @@ class ConfigPanel {
 
   bool init(void *window, int width, int height);
   void onDraw();
+  inline void setVulkanAvailable(bool available) { vulkanAvailable_ = available; }
 
   void update();
   void updateSize(int width, int height);
@@ -64,6 +65,7 @@ class ConfigPanel {
 
   int frameWidth_ = 0;
   int frameHeight_ = 0;
+  bool vulkanAvailable_ = true;
 
   float lightPositionAngle_ = glm::radians(235.f);
 
