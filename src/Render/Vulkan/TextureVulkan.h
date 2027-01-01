@@ -95,14 +95,14 @@ class TextureVulkan : public Texture {
 
   VkSemaphore getSemaphoreWait() {
     if (needGLInterop_) {
-      return glInterop_.getSemaphoreGLComplete();
+      return glInterop_.consumeSemaphoreWait();
     }
     return VK_NULL_HANDLE;
   }
 
   VkSemaphore getSemaphoreSignal() {
     if (needGLInterop_) {
-      return glInterop_.getSemaphoreGLReady();
+      return glInterop_.markSemaphoreSignal();
     }
     return VK_NULL_HANDLE;
   }
@@ -123,7 +123,6 @@ class TextureVulkan : public Texture {
  protected:
   void createImage(const void *pNext = nullptr);
   void createImageResolve(const void *pNext = nullptr);
-  bool createImageHost(uint32_t level);
   void createImageView(VkImageView &view, VkImage &image);
   void generateMipmaps();
   void setImageDataInternal(const std::vector<const void *> &buffers, VkDeviceSize imageSize);
@@ -155,11 +154,9 @@ class TextureVulkan : public Texture {
   bool needGLInterop_ = false;
   VKGLInterop glInterop_;
 
-  // for memory dump
-  AllocatedImage hostImage_{};
-  VkSubresourceLayout hostSubResLayout_{};
-  uint8_t *hostImageMappedPtr_ = nullptr;
-  uint32_t hostImageLevel_ = 0;
+  // for memory readback / dump
+  AllocatedBuffer readbackBuffer_{};
+  VkDeviceSize readbackBufferSize_ = 0;
 };
 
 }

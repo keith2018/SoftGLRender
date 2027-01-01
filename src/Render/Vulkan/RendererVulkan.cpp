@@ -184,24 +184,17 @@ void RendererVulkan::endRenderPass() {
   // transition attachments layout
   fbo_->transitionLayoutEndPass(drawCmd_);
 
-  // semaphores from attachments
+  // semaphores from attachments (e.g. VK-GL interop)
   semaphoresWait_ = fbo_->getAttachmentsSemaphoresWait();
   semaphoresSignal_ = fbo_->getAttachmentsSemaphoresSignal();
 
-  // semaphores from last pass
-  if (lastPassSemaphore_ != VK_NULL_HANDLE) {
-    semaphoresWait_.push_back(lastPassSemaphore_);
-  }
-  if (commandBuffer_->semaphore != VK_NULL_HANDLE) {
-    semaphoresSignal_.push_back(commandBuffer_->semaphore);
-  }
-
   vkCtx_.endCommands(commandBuffer_, semaphoresWait_, semaphoresSignal_);
-  lastPassSemaphore_ = commandBuffer_->semaphore;
 }
 
 void RendererVulkan::waitIdle() {
-  VK_CHECK(vkQueueWaitIdle(vkCtx_.getGraphicsQueue()));
+  if (vkCtx_.getGraphicsQueue() != VK_NULL_HANDLE) {
+    VK_CHECK(vkQueueWaitIdle(vkCtx_.getGraphicsQueue()));
+  }
 }
 
 }

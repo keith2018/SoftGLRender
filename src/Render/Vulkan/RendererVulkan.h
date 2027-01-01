@@ -72,7 +72,6 @@ class RendererVulkan : public Renderer {
 
   CommandBuffer *commandBuffer_ = nullptr;
   VkCommandBuffer drawCmd_ = VK_NULL_HANDLE;
-  VkSemaphore lastPassSemaphore_ = VK_NULL_HANDLE;
 
   std::vector<VkSemaphore> semaphoresWait_;
   std::vector<VkSemaphore> semaphoresSignal_;

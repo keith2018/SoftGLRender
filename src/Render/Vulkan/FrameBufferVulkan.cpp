@@ -9,7 +9,48 @@
 
 namespace SoftGL {
 
-bool FrameBufferVulkan::createVkRenderPass() {
+size_t FrameBufferVulkan::getRenderPassCacheKey() {
+  size_t seed = 0;
+  HashUtils::hashCombine(seed, colorReady_);
+  if (colorReady_) {
+    auto *colorTex = getAttachmentColor();
+    HashUtils::hashCombine(seed, (uint32_t) VK::cvtImageFormat(colorTex->format, colorTex->usage));
+    HashUtils::hashCombine(seed, (uint32_t) colorTex->getSampleCount());
+    HashUtils::hashCombine(seed, colorTex->multiSample);
+    HashUtils::hashCombine(seed, clearStates_.colorFlag);
+  }
+  HashUtils::hashCombine(seed, depthReady_);
+  if (depthReady_) {
+    auto *depthTex = getAttachmentDepth();
+    HashUtils::hashCombine(seed, (uint32_t) VK::cvtImageFormat(depthTex->format, depthTex->usage));
+    HashUtils::hashCombine(seed, (uint32_t) depthTex->getSampleCount());
+    HashUtils::hashCombine(seed, depthTex->multiSample);
+    HashUtils::hashCombine(seed, clearStates_.depthFlag);
+  }
+  return seed;
+}
+
+size_t FrameBufferVulkan::getFramebufferCacheKey() {
+  size_t seed = 0;
+  HashUtils::hashCombine(seed, (void *) currRenderPass_);
+  HashUtils::hashCombine(seed, width_);
+  HashUtils::hashCombine(seed, height_);
+  HashUtils::hashCombine(seed, colorReady_);
+  if (colorReady_) {
+    HashUtils::hashCombine(seed, getAttachmentColor()->getId());
+    HashUtils::hashCombine(seed, colorAttachment_.layer);
+    HashUtils::hashCombine(seed, colorAttachment_.level);
+  }
+  HashUtils::hashCombine(seed, depthReady_);
+  if (depthReady_) {
+    HashUtils::hashCombine(seed, getAttachmentDepth()->getId());
+    HashUtils::hashCombine(seed, depthAttachment_.layer);
+    HashUtils::hashCombine(seed, depthAttachment_.level);
+  }
+  return seed;
+}
+
+bool FrameBufferVulkan::createVkRenderPass(VkRenderPass &renderPass) {
   VkAttachmentReference colorAttachmentRef{};
   colorAttachmentRef.attachment = VK_ATTACHMENT_UNUSED;
   colorAttachmentRef.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -28,16 +69,19 @@ bool FrameBufferVulkan::createVkRenderPass() {
 
     VkAttachmentDescription colorAttachment{};
     colorAttachment.format = VK::cvtImageFormat(colorTex->format, colorTex->usage);
-    colorAttachment.samples = getAttachmentColor()->getSampleCount();
-    colorAttachment.loadOp = clearStates_.colorFlag ? VK_ATTACHMENT_LOAD_OP_CLEAR : (colorTex->multiSample ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
-                                                                                                           : VK_ATTACHMENT_LOAD_OP_LOAD);
-    colorAttachment.storeOp = colorTex->multiSample > VK_SAMPLE_COUNT_1_BIT ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+    colorAttachment.samples = colorTex->getSampleCount();
+    colorAttachment.loadOp = clearStates_.colorFlag ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                                    : (colorTex->multiSample ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                                                                             : VK_ATTACHMENT_LOAD_OP_LOAD);
+    colorAttachment.storeOp = colorTex->multiSample ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
     colorAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     colorAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    colorAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    colorAttachment.initialLayout = (colorAttachment.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+                                        ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                        : VK_IMAGE_LAYOUT_UNDEFINED;
     colorAttachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
-    colorAttachmentRef.attachment = attachments.size();
+    colorAttachmentRef.attachment = static_cast<uint32_t>(attachments.size());
     attachments.push_back(colorAttachment);
   }
 
@@ -46,15 +90,15 @@ bool FrameBufferVulkan::createVkRenderPass() {
 
     VkAttachmentDescription depthAttachment{};
     depthAttachment.format = VK::cvtImageFormat(depthTex->format, depthTex->usage);
-    depthAttachment.samples = getAttachmentDepth()->getSampleCount();
-    depthAttachment.loadOp = clearStates_.depthFlag ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-    depthAttachment.storeOp = colorReady_ ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+    depthAttachment.samples = depthTex->getSampleCount();
+    depthAttachment.loadOp = clearStates_.depthFlag ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    depthAttachment.storeOp = depthTex->multiSample ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
     depthAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     depthAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     depthAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     depthAttachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
-    depthAttachmentRef.attachment = attachments.size();
+    depthAttachmentRef.attachment = static_cast<uint32_t>(attachments.size());
     attachments.push_back(depthAttachment);
   }
 
@@ -70,9 +114,9 @@ bool FrameBufferVulkan::createVkRenderPass() {
       colorResolveAttachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       colorResolveAttachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
       colorResolveAttachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-      colorResolveAttachment.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      colorResolveAttachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
-      resolveAttachmentRef.attachment = attachments.size();
+      resolveAttachmentRef.attachment = static_cast<uint32_t>(attachments.size());
       attachments.push_back(colorResolveAttachment);
     }
   }
@@ -81,47 +125,47 @@ bool FrameBufferVulkan::createVkRenderPass() {
   subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
   subpass.colorAttachmentCount = 1;
   subpass.pColorAttachments = &colorAttachmentRef;
-  subpass.pDepthStencilAttachment = &depthAttachmentRef;
-  subpass.pResolveAttachments = &resolveAttachmentRef;
+  subpass.pDepthStencilAttachment = depthReady_ ? &depthAttachmentRef : nullptr;
+  subpass.pResolveAttachments = (resolveAttachmentRef.attachment != VK_ATTACHMENT_UNUSED) ? &resolveAttachmentRef : nullptr;
 
   VkRenderPassCreateInfo renderPassInfo{};
   renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-  renderPassInfo.attachmentCount = attachments.size();
+  renderPassInfo.attachmentCount = static_cast<uint32_t>(attachments.size());
   renderPassInfo.pAttachments = attachments.data();
   renderPassInfo.subpassCount = 1;
   renderPassInfo.pSubpasses = &subpass;
   renderPassInfo.dependencyCount = 0;
 
-  VK_CHECK(vkCreateRenderPass(device_, &renderPassInfo, nullptr, currRenderPass_));
+  VK_CHECK(vkCreateRenderPass(device_, &renderPassInfo, nullptr, &renderPass));
   return true;
 }
 
-bool FrameBufferVulkan::createVkFramebuffer() {
-  currFbo_->attachments.clear();
+bool FrameBufferVulkan::createVkFramebuffer(FrameBufferContainerVK &fbo) {
+  fbo.attachments.clear();
 
   if (colorReady_) {
     auto *texColor = getAttachmentColor();
-    currFbo_->attachments.push_back(texColor->createAttachmentView(VK_IMAGE_ASPECT_COLOR_BIT, colorAttachment_.layer, colorAttachment_.level));
+    fbo.attachments.push_back(texColor->createAttachmentView(VK_IMAGE_ASPECT_COLOR_BIT, colorAttachment_.layer, colorAttachment_.level));
   }
   if (depthReady_) {
     auto *texDepth = getAttachmentDepth();
-    currFbo_->attachments.push_back(texDepth->createAttachmentView(VK_IMAGE_ASPECT_DEPTH_BIT, depthAttachment_.layer, depthAttachment_.level));
+    fbo.attachments.push_back(texDepth->createAttachmentView(VK_IMAGE_ASPECT_DEPTH_BIT, depthAttachment_.layer, depthAttachment_.level));
   }
   // color resolve
   if (colorReady_ && isMultiSample()) {
     auto *texColor = getAttachmentColor();
-    currFbo_->attachments.push_back(texColor->createResolveView());
+    fbo.attachments.push_back(texColor->createResolveView());
   }
 
   VkFramebufferCreateInfo framebufferCreateInfo{};
   framebufferCreateInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-  framebufferCreateInfo.renderPass = *currRenderPass_;
-  framebufferCreateInfo.attachmentCount = currFbo_->attachments.size();
-  framebufferCreateInfo.pAttachments = currFbo_->attachments.data();
+  framebufferCreateInfo.renderPass = currRenderPass_;
+  framebufferCreateInfo.attachmentCount = static_cast<uint32_t>(fbo.attachments.size());
+  framebufferCreateInfo.pAttachments = fbo.attachments.data();
   framebufferCreateInfo.width = width_;
   framebufferCreateInfo.height = height_;
   framebufferCreateInfo.layers = 1;
-  VK_CHECK(vkCreateFramebuffer(device_, &framebufferCreateInfo, nullptr, &currFbo_->framebuffer));
+  VK_CHECK(vkCreateFramebuffer(device_, &framebufferCreateInfo, nullptr, &fbo.framebuffer));
 
   return true;
 }
@@ -146,7 +190,7 @@ void FrameBufferVulkan::transitionLayoutBeginPass(VkCommandBuffer cmdBuffer) {
                                            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                                            VK_IMAGE_LAYOUT_UNDEFINED,
                                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                           VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     }
   }
@@ -167,7 +211,7 @@ void FrameBufferVulkan::transitionLayoutBeginPass(VkCommandBuffer cmdBuffer) {
                                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
                                            VK_IMAGE_LAYOUT_UNDEFINED,
                                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                           VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                           VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT);
     }
   }

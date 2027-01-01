@@ -5,6 +5,7 @@
  */
 
 #include "VKContext.h"
+#include <cstring>
 #include "Base/Logger.h"
 #include "Base/Timer.h"
 #include "VulkanUtils.h"
@@ -41,17 +42,13 @@ const std::vector<const char *> kValidationLayers = {
 };
 
 const std::vector<const char *> kRequiredInstanceExtensions = {
-#ifdef PLATFORM_OSX
-    VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
-#endif
     VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
 };
 
 const std::vector<const char *> kRequiredDeviceExtensions = {
-#ifdef PLATFORM_OSX
-    VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
-#endif
 };
+
+constexpr const char *kPortabilitySubsetExtensionName = "VK_KHR_portability_subset";
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL vkDebugCallback(VkDebugUtilsMessageSeverityFlagBitsEXT messageSeverity,
                                                       VkDebugUtilsMessageTypeFlagsEXT messageType,
@@ -89,6 +86,9 @@ bool VKContext::create(bool debugOutput) {
   }
 
   debugOutput_ = debugOutput;
+  instanceExtensions_.clear();
+  deviceExtensions_.clear();
+  VKGLInterop::setVkExtensionsAvailable(true);
 
   // query instance extensions
   uint32_t extensionCount = 0;
@@ -115,16 +115,24 @@ bool VKContext::create(bool debugOutput) {
   allocatorCreateInfo.instance = instance_;
   allocatorCreateInfo.pVulkanFunctions = nullptr;
 
-  VK_CHECK(vmaCreateAllocator(&allocatorCreateInfo, &allocator_));
+  VkResult vmaRet = vmaCreateAllocator(&allocatorCreateInfo, &allocator_);
+  if (vmaRet != VK_SUCCESS) {
+    LOGE("VkResult: %s, %s:%d, vmaCreateAllocator", vkResultStr(vmaRet), __FILE__, __LINE__);
+    return false;
+  }
 
   // OpenGL interop
-  VKGLInterop::checkFunctionsAvailable();
+  VKGLInterop::checkFunctionsAvailable(deviceUUID_);
 
   return true;
 }
 
 void VKContext::destroy() {
   FUNCTION_TIMED("VKContext::destroy");
+
+  if (device_ != VK_NULL_HANDLE) {
+    vkDeviceWaitIdle(device_);
+  }
 
   for (auto &kv : uniformBufferPool_) {
     for (auto &buff : kv.second) {
@@ -133,6 +141,7 @@ void VKContext::destroy() {
       buff.inUse = false;
     }
   }
+  uniformBufferPool_.clear();
 
   for (auto &cmd : commandBuffers_) {
     vkDestroyFence(device_, cmd.fence, nullptr);
@@ -141,21 +150,36 @@ void VKContext::destroy() {
       vkFreeCommandBuffers(device_, commandPool_, 1, &cmd.cmdBuffer);
     }
   }
-  vkDestroyCommandPool(device_, commandPool_, nullptr);
+  commandBuffers_.clear();
+
+  if (commandPool_ != VK_NULL_HANDLE) {
+    vkDestroyCommandPool(device_, commandPool_, nullptr);
+    commandPool_ = VK_NULL_HANDLE;
+  }
 
   // vma
-  vmaDestroyAllocator(allocator_);
+  if (allocator_ != VK_NULL_HANDLE) {
+    vmaDestroyAllocator(allocator_);
+    allocator_ = VK_NULL_HANDLE;
+  }
 
   // debug output
-  if (debugOutput_) {
+  if (debugOutput_ && debugMessenger_ != VK_NULL_HANDLE) {
     if (VKLoader::vkDestroyDebugUtilsMessengerEXT != nullptr) {
       VKLoader::vkDestroyDebugUtilsMessengerEXT(instance_, debugMessenger_, nullptr);
     }
+    debugMessenger_ = VK_NULL_HANDLE;
   }
 
   // device & instance
-  vkDestroyDevice(device_, nullptr);
-  vkDestroyInstance(instance_, nullptr);
+  if (device_ != VK_NULL_HANDLE) {
+    vkDestroyDevice(device_, nullptr);
+    device_ = VK_NULL_HANDLE;
+  }
+  if (instance_ != VK_NULL_HANDLE) {
+    vkDestroyInstance(instance_, nullptr);
+    instance_ = VK_NULL_HANDLE;
+  }
 }
 
 CommandBuffer *VKContext::getNewCommandBuffer() {
@@ -336,12 +360,15 @@ bool VKContext::createInstance() {
 
   VkInstanceCreateInfo createInfo{};
   createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-#ifdef PLATFORM_OSX
-  createInfo.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
-#endif
   createInfo.pApplicationInfo = &appInfo;
 
   auto extensions = kRequiredInstanceExtensions;
+#ifdef PLATFORM_OSX
+  if (instanceExtensions_.find(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME) != instanceExtensions_.end()) {
+    createInfo.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    extensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+  }
+#endif
   if (debugOutput_) {
     extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
   }
@@ -367,7 +394,11 @@ bool VKContext::createInstance() {
     createInfo.pNext = nullptr;
   }
 
-  VK_CHECK(vkCreateInstance(&createInfo, nullptr, &instance_));
+  VkResult ret = vkCreateInstance(&createInfo, nullptr, &instance_);
+  if (ret != VK_SUCCESS) {
+    LOGE("VkResult: %s, %s:%d, vkCreateInstance", vkResultStr(ret), __FILE__, __LINE__);
+    return false;
+  }
 
   VKLoader::init(instance_);
   return true;
@@ -407,12 +438,35 @@ bool VKContext::pickPhysicalDevice() {
   std::vector<VkPhysicalDevice> devices(deviceCount);
   VK_CHECK(vkEnumeratePhysicalDevices(instance_, &deviceCount, devices.data()));
 
+  int bestScore = -1;
   for (const auto &device : devices) {
     QueueFamilyIndices indices = findQueueFamilies(device);
-    if (indices.isComplete()) {
+    if (!indices.isComplete()) {
+      continue;
+    }
+
+    VkPhysicalDeviceIDProperties idProps{};
+    idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &idProps;
+    vkGetPhysicalDeviceProperties2(device, &props2);
+
+    int score = 0;
+    if (VKGLInterop::matchesGLDeviceUUID(idProps.deviceUUID)) {
+      score += 1000;
+    }
+    if (props2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+      score += 100;
+    } else if (props2.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+      score += 50;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
       queueIndices_ = indices;
       physicalDevice_ = device;
-      break;
+      memcpy(deviceUUID_, idProps.deviceUUID, VK_UUID_SIZE);
     }
   }
 
@@ -421,7 +475,7 @@ bool VKContext::pickPhysicalDevice() {
     vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &deviceMemoryProperties_);
 
     // query device extensions
-    uint32_t extensionCount;
+    uint32_t extensionCount = 0;
     vkEnumerateDeviceExtensionProperties(physicalDevice_, nullptr, &extensionCount, nullptr);
     std::vector<VkExtensionProperties> deviceExtensions(extensionCount);
     vkEnumerateDeviceExtensionProperties(physicalDevice_, nullptr, &extensionCount, deviceExtensions.data());
@@ -442,15 +496,25 @@ bool VKContext::createLogicalDevice() {
   float queuePriority = 1.0f;
   queueCreateInfo.pQueuePriorities = &queuePriority;
 
-  VkPhysicalDeviceFeatures deviceFeatures{};
+  VkPhysicalDeviceFeatures supportedFeatures{};
+  vkGetPhysicalDeviceFeatures(physicalDevice_, &supportedFeatures);
+
+  deviceFeatures_ = {};
+  deviceFeatures_.fillModeNonSolid = supportedFeatures.fillModeNonSolid;
+  deviceFeatures_.wideLines = supportedFeatures.wideLines;
 
   VkDeviceCreateInfo createInfo{};
   createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
   createInfo.pQueueCreateInfos = &queueCreateInfo;
   createInfo.queueCreateInfoCount = 1;
-  createInfo.pEnabledFeatures = &deviceFeatures;
+  createInfo.pEnabledFeatures = &deviceFeatures_;
 
   auto extensions = kRequiredDeviceExtensions;
+#ifdef PLATFORM_OSX
+  if (deviceExtensions_.find(kPortabilitySubsetExtensionName) != deviceExtensions_.end()) {
+    extensions.push_back(kPortabilitySubsetExtensionName);
+  }
+#endif
   auto &glInteropExt = VKGLInterop::getRequiredDeviceExtensions();
   if (extensionsExits(glInteropExt, deviceExtensions_)) {
     extensions.insert(extensions.end(), glInteropExt.begin(), glInteropExt.end());
@@ -460,15 +524,14 @@ bool VKContext::createLogicalDevice() {
   }
   createInfo.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
   createInfo.ppEnabledExtensionNames = extensions.data();
+  createInfo.enabledLayerCount = 0;
+  createInfo.ppEnabledLayerNames = nullptr;
 
-  if (debugOutput_) {
-    createInfo.enabledLayerCount = static_cast<uint32_t>(kValidationLayers.size());
-    createInfo.ppEnabledLayerNames = kValidationLayers.data();
-  } else {
-    createInfo.enabledLayerCount = 0;
+  VkResult ret = vkCreateDevice(physicalDevice_, &createInfo, nullptr, &device_);
+  if (ret != VK_SUCCESS) {
+    LOGE("VkResult: %s, %s:%d, vkCreateDevice", vkResultStr(ret), __FILE__, __LINE__);
+    return false;
   }
-
-  VK_CHECK(vkCreateDevice(physicalDevice_, &createInfo, nullptr, &device_));
   vkGetDeviceQueue(device_, queueIndices_.graphicsFamily, 0, &graphicsQueue_);
   return true;
 }
@@ -578,7 +641,22 @@ void VKContext::createStagingBuffer(AllocatedBuffer &buffer, VkDeviceSize size) 
   VK_CHECK(vmaCreateBuffer(allocator_, &bufferInfo, &allocInfo, &buffer.buffer, &buffer.allocation, &buffer.allocInfo));
 }
 
-bool VKContext::createImageMemory(AllocatedImage &image, uint32_t properties, const void *pNext) {
+void VKContext::createReadbackBuffer(AllocatedBuffer &buffer, VkDeviceSize size) {
+  VkBufferCreateInfo bufferInfo{};
+  bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+  bufferInfo.size = size;
+  bufferInfo.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+  bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+  VmaAllocationCreateInfo allocInfo{};
+  allocInfo.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+  allocInfo.usage = VMA_MEMORY_USAGE_GPU_TO_CPU;
+
+  VK_CHECK(vmaCreateBuffer(allocator_, &bufferInfo, &allocInfo, &buffer.buffer, &buffer.allocation, &buffer.allocInfo));
+}
+
+bool VKContext::createImageMemory(AllocatedImage &image, uint32_t properties, const void *pNext,
+                                  bool logError, bool dedicated) {
   if (image.memory != VK_NULL_HANDLE) {
     return true;
   }
@@ -587,13 +665,25 @@ bool VKContext::createImageMemory(AllocatedImage &image, uint32_t properties, co
   vkGetImageMemoryRequirements(device_, image.image, &memReqs);
   image.allocationSize = memReqs.size;
 
+  VkMemoryDedicatedAllocateInfo dedicatedAllocInfo{};
+  const void *allocPNext = pNext;
+  if (dedicated) {
+    dedicatedAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    dedicatedAllocInfo.pNext = pNext;
+    dedicatedAllocInfo.image = image.image;
+    dedicatedAllocInfo.buffer = VK_NULL_HANDLE;
+    allocPNext = &dedicatedAllocInfo;
+  }
+
   VkMemoryAllocateInfo memAllocInfo{};
   memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-  memAllocInfo.pNext = pNext;
+  memAllocInfo.pNext = allocPNext;
   memAllocInfo.allocationSize = memReqs.size;
   memAllocInfo.memoryTypeIndex = getMemoryTypeIndex(memReqs.memoryTypeBits, properties);
   if (memAllocInfo.memoryTypeIndex == VK_MAX_MEMORY_TYPES) {
-    LOGE("vulkan memory type not available, property flags: 0x%x", properties);
+    if (logError) {
+      LOGE("vulkan memory type not available, property flags: 0x%x", properties);
+    }
     return false;
   }
   VK_CHECK(vkAllocateMemory(device_, &memAllocInfo, nullptr, &image.memory));

@@ -8,6 +8,7 @@
 
 #include "Viewer.h"
 #include "Config.h"
+#include "Render/OpenGL/OpenGLUtils.h"
 #include "Render/Vulkan/RendererVulkan.h"
 #include "Render/Vulkan/TextureVulkan.h"
 #include "Render/Vulkan/VKGLInterop.h"
@@ -28,32 +29,49 @@ class ViewerVulkan : public Viewer {
     camera_->setReverseZ(config_.reverseZ);
     cameraDepth_->setReverseZ(config_.reverseZ);
 
-    if (glInterop_ && VKGLInterop::isAvailable()) {
-      glInterop_->signalGLComplete();
+    if (VKGLInterop::isAvailable()) {
+      auto prevTex = interopTex_.lock();
+      if (prevTex && prevTex == texColorMain_) {
+        bool wantMSAA = (config_.aaType == AAType_MSAA);
+        if (prevTex->multiSample != wantMSAA) {
+          // output texture will be recreated in setupMainBuffers; sync before destroying it
+          glFinish();
+          waitRenderIdle();
+          interopTex_.reset();
+        } else {
+          auto *vkTex = dynamic_cast<TextureVulkan *>(prevTex.get());
+          if (vkTex) {
+            vkTex->getGLInterop().signalGLComplete();
+          }
+        }
+      }
     }
   }
 
   int swapBuffer() override {
     auto *vkTex = dynamic_cast<TextureVulkan *>(texColorMain_.get());
+    if (!vkTex) {
+      return outTexId_;
+    }
 
-    // first round or texture changed
-    if (glInterop_ != &vkTex->getGLInterop()) {
-      glInterop_ = &vkTex->getGLInterop();
-      if (VKGLInterop::isAvailable()) {
+    if (VKGLInterop::isAvailable()) {
+      auto prevTex = interopTex_.lock();
+      // first round or texture changed
+      if (prevTex != texColorMain_) {
+        interopTex_ = texColorMain_;
         // create new GL texture
         if (interopOutTex_ > 0) {
           GL_CHECK(glDeleteTextures(1, &interopOutTex_));
+          interopOutTex_ = 0;
         }
         interopOutTex_ = createGLTexture2D();
 
         // set texture storage
         GL_CHECK(glBindTexture(GL_TEXTURE_2D, interopOutTex_));
-        glInterop_->setGLTexture2DStorage(interopOutTex_, 1, GL_RGBA8, vkTex->width, vkTex->height);
+        vkTex->getGLInterop().setGLTexture2DStorage(interopOutTex_, 1, GL_RGBA8, vkTex->width, vkTex->height);
       }
-    }
 
-    if (glInterop_ && VKGLInterop::isAvailable()) {
-      glInterop_->waitGLReady();
+      vkTex->getGLInterop().waitGLReady();
       return (int) interopOutTex_;
     }
 
@@ -75,16 +93,20 @@ class ViewerVulkan : public Viewer {
   }
 
   bool create(int width, int height, int outTexId) override {
-    glInterop_ = nullptr;
+    interopTex_.reset();
     return Viewer::create(width, height, outTexId);
   }
 
   void destroy() override {
+    if (interopOutTex_ > 0 && glFinish) {
+      glFinish();
+    }
+    interopTex_.reset();
     Viewer::destroy();
     if (interopOutTex_ > 0) {
       GL_CHECK(glDeleteTextures(1, &interopOutTex_));
+      interopOutTex_ = 0;
     }
-    glInterop_ = nullptr;
   }
 
   std::shared_ptr<Renderer> createRenderer() override {
@@ -131,7 +153,7 @@ class ViewerVulkan : public Viewer {
 
  private:
   GLuint interopOutTex_ = 0;
-  VKGLInterop *glInterop_ = nullptr;
+  std::weak_ptr<Texture> interopTex_;
 };
 
 }

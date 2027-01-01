@@ -6,7 +6,9 @@
 
 #pragma once
 
+#include <unordered_map>
 #include "Base/UUID.h"
+#include "Base/HashUtils.h"
 #include "Render/Framebuffer.h"
 #include "Render/Vulkan/TextureVulkan.h"
 #include "VKContext.h"
@@ -25,14 +27,14 @@ class FrameBufferVulkan : public FrameBuffer {
   }
 
   virtual ~FrameBufferVulkan() {
-    for (auto &pass : renderPassCache_) {
-      vkDestroyRenderPass(device_, pass, nullptr);
+    for (auto &kv : renderPassCache_) {
+      vkDestroyRenderPass(device_, kv.second, nullptr);
     }
 
-    for (auto &fbo : fboCache_) {
-      vkDestroyFramebuffer(device_, fbo.framebuffer, nullptr);
+    for (auto &kv : fboCache_) {
+      vkDestroyFramebuffer(device_, kv.second.framebuffer, nullptr);
 
-      for (auto &view : fbo.attachments) {
+      for (auto &view : kv.second.attachments) {
         vkDestroyImageView(device_, view, nullptr);
       }
     }
@@ -97,19 +99,36 @@ class FrameBufferVulkan : public FrameBuffer {
 
     bool success = true;
 
-    if (renderPassDirty_) {
-      renderPassDirty_ = false;
-      renderPassCache_.emplace_back();
-      currRenderPass_ = &renderPassCache_.back();
-      success = createVkRenderPass();
-    }
-    if (success && fboDirty_) {
-      fboDirty_ = false;
-      fboCache_.emplace_back();
-      currFbo_ = &fboCache_.back();
-      success = createVkFramebuffer();
+    size_t rpKey = getRenderPassCacheKey();
+    auto rpIt = renderPassCache_.find(rpKey);
+    if (rpIt != renderPassCache_.end()) {
+      currRenderPass_ = rpIt->second;
+    } else {
+      VkRenderPass newPass = VK_NULL_HANDLE;
+      success = createVkRenderPass(newPass);
+      if (success) {
+        renderPassCache_[rpKey] = newPass;
+        currRenderPass_ = newPass;
+      }
     }
 
+    if (success) {
+      size_t fboKey = getFramebufferCacheKey();
+      auto fboIt = fboCache_.find(fboKey);
+      if (fboIt != fboCache_.end()) {
+        currFbo_ = fboIt->second.framebuffer;
+      } else {
+        FrameBufferContainerVK newFbo{};
+        success = createVkFramebuffer(newFbo);
+        if (success) {
+          currFbo_ = newFbo.framebuffer;
+          fboCache_[fboKey] = std::move(newFbo);
+        }
+      }
+    }
+
+    renderPassDirty_ = false;
+    fboDirty_ = false;
     return success;
   }
 
@@ -118,11 +137,11 @@ class FrameBufferVulkan : public FrameBuffer {
   }
 
   inline VkRenderPass &getRenderPass() {
-    return *currRenderPass_;
+    return currRenderPass_;
   }
 
   inline VkFramebuffer &getVkFramebuffer() {
-    return currFbo_->framebuffer;
+    return currFbo_;
   }
 
   inline VkSampleCountFlagBits getSampleCount() {
@@ -166,8 +185,10 @@ class FrameBufferVulkan : public FrameBuffer {
   std::vector<VkSemaphore> &getAttachmentsSemaphoresSignal();
 
  private:
-  bool createVkRenderPass();
-  bool createVkFramebuffer();
+  bool createVkRenderPass(VkRenderPass &renderPass);
+  bool createVkFramebuffer(FrameBufferContainerVK &fbo);
+  size_t getRenderPassCacheKey();
+  size_t getFramebufferCacheKey();
 
  private:
   UUID<FrameBufferVulkan> uuid_;
@@ -182,15 +203,14 @@ class FrameBufferVulkan : public FrameBuffer {
 
   ClearStates clearStates_{};
 
-  VkRenderPass *currRenderPass_ = nullptr;
-  FrameBufferContainerVK *currFbo_ = nullptr;
+  VkRenderPass currRenderPass_ = VK_NULL_HANDLE;
+  VkFramebuffer currFbo_ = VK_NULL_HANDLE;
 
   std::vector<VkSemaphore> attachmentsSemaphoresWait_;
   std::vector<VkSemaphore> attachmentsSemaphoresSignal_;
 
-  // TODO purge outdated elements
-  std::vector<VkRenderPass> renderPassCache_;
-  std::vector<FrameBufferContainerVK> fboCache_;
+  std::unordered_map<size_t, VkRenderPass> renderPassCache_;
+  std::unordered_map<size_t, FrameBufferContainerVK> fboCache_;
 };
 
 }

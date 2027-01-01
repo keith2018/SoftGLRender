@@ -101,6 +101,14 @@ class VKContext {
     return deviceProperties_;
   }
 
+  inline const VkPhysicalDeviceFeatures &getPhysicalDeviceFeatures() const {
+    return deviceFeatures_;
+  }
+
+  inline const uint8_t *getPhysicalDeviceUUID() const {
+    return deviceUUID_;
+  }
+
   inline VmaAllocator &allocator() {
     return allocator_;
   }
@@ -118,7 +126,9 @@ class VKContext {
   void createGPUBuffer(AllocatedBuffer &buffer, VkDeviceSize size, VkBufferUsageFlags usage);
   void createUniformBuffer(AllocatedBuffer &buffer, VkDeviceSize size);
   void createStagingBuffer(AllocatedBuffer &buffer, VkDeviceSize size);
-  bool createImageMemory(AllocatedImage &image, uint32_t properties, const void *pNext = nullptr);
+  void createReadbackBuffer(AllocatedBuffer &buffer, VkDeviceSize size);
+  bool createImageMemory(AllocatedImage &image, uint32_t properties, const void *pNext = nullptr,
+                         bool logError = true, bool dedicated = false);
 
   bool linearBlitAvailable(VkFormat imageFormat);
 
@@ -167,7 +177,9 @@ class VKContext {
   std::unordered_map<std::string, VkExtensionProperties> deviceExtensions_;
 
   VkPhysicalDeviceProperties deviceProperties_{};
+  VkPhysicalDeviceFeatures deviceFeatures_{};
   VkPhysicalDeviceMemoryProperties deviceMemoryProperties_{};
+  uint8_t deviceUUID_[VK_UUID_SIZE]{};
 };
 
 }
