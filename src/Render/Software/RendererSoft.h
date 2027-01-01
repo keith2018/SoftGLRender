@@ -84,7 +84,7 @@ class RendererSoft : public Renderer {
   void rasterizationPolygonsPoint(std::vector<PrimitiveHolder> &primitives);
   void rasterizationPolygonsLine(std::vector<PrimitiveHolder> &primitives);
   void rasterizationPolygonsTriangle(std::vector<PrimitiveHolder> &primitives);
-  void rasterizationTile(int tileIdx, int tileCols, PixelQuadContext &quad);
+  void rasterizationTile(int tileIdx, int tileCols, int tileSize, PixelQuadContext &quad);
   void shadePixelQuad(PixelQuadContext &quad);
 
   bool earlyZTest(PixelQuadContext &quad);

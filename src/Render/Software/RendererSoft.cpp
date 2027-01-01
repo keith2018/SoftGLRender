@@ -637,6 +637,15 @@ void RendererSoft::rasterizationPolygonsTriangle(std::vector<PrimitiveHolder> &p
   }
 
   int tileSize = rasterBlockSize_;
+  const size_t targetTiles = std::max<size_t>(16, (threadPool_.getThreadCnt() + 1) * 2);
+  while (tileSize > 2) {
+    int cols = (vpW + tileSize - 1) / tileSize;
+    int rows = (vpH + tileSize - 1) / tileSize;
+    if ((size_t) cols * (size_t) rows >= targetTiles) {
+      break;
+    }
+    tileSize >>= 1;
+  }
   int tileCols = (vpW + tileSize - 1) / tileSize;
   int tileRows = (vpH + tileSize - 1) / tileSize;
   int tileCnt = tileCols * tileRows;
@@ -746,12 +755,12 @@ void RendererSoft::rasterizationPolygonsTriangle(std::vector<PrimitiveHolder> &p
   }
 
 #ifdef RASTER_MULTI_THREAD
-  threadPool_.parallelFor(activeTiles_.size(), [this, tileCols](size_t taskIdx, size_t threadId) {
-    rasterizationTile(activeTiles_[taskIdx], tileCols, threadQuadCtx_[threadId]);
+  threadPool_.parallelFor(activeTiles_.size(), [this, tileCols, tileSize](size_t taskIdx, size_t threadId) {
+    rasterizationTile(activeTiles_[taskIdx], tileCols, tileSize, threadQuadCtx_[threadId]);
   });
 #else
   for (int tileIdx : activeTiles_) {
-    rasterizationTile(tileIdx, tileCols, threadQuadCtx_[0]);
+    rasterizationTile(tileIdx, tileCols, tileSize, threadQuadCtx_[0]);
   }
 #endif
 }
@@ -840,9 +849,8 @@ void RendererSoft::rasterizationLine(VertexHolder *v0, VertexHolder *v1, float l
   }
 }
 
-void RendererSoft::rasterizationTile(int tileIdx, int tileCols, PixelQuadContext &pixelQuad) {
+void RendererSoft::rasterizationTile(int tileIdx, int tileCols, int tileSize, PixelQuadContext &pixelQuad) {
   // TODO top-left rule
-  int tileSize = rasterBlockSize_;
   int tx = tileIdx % tileCols;
   int ty = tileIdx / tileCols;
   int tileMinX = tx * tileSize;
